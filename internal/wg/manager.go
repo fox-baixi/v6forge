@@ -1,0 +1,1480 @@
+package wg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"math/big"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fox-baixi/v6forge/internal/model"
+	"github.com/fox-baixi/v6forge/internal/netmgr"
+	"github.com/fox-baixi/v6forge/internal/store"
+)
+
+const (
+	serverLinkULA      = "fd52:5061:6e65:6c00::1/64"
+	clientRouteTableID = 51820
+)
+
+// PeerLiveStats contains live kernel telemetry from `wg show <iface> dump`.
+type PeerLiveStats struct {
+	Endpoint        string `json:"endpoint,omitempty"`
+	LatestHandshake int64  `json:"latest_handshake"`
+	RxBytes         int64  `json:"rx_bytes"`
+	TxBytes         int64  `json:"tx_bytes"`
+	Online          bool   `json:"online"`
+}
+
+// RuntimeStatus summarizes host WireGuard/ndppd tool availability and live state.
+type RuntimeStatus struct {
+	WGInstalled    bool                     `json:"wg_installed"`
+	WGVersion      string                   `json:"wg_version,omitempty"`
+	NDPPDInstalled bool                     `json:"ndppd_installed"`
+	Running        bool                     `json:"running"`
+	Interface      string                   `json:"interface"`
+	LastError      string                   `json:"last_error,omitempty"`
+	LivePeers      map[string]PeerLiveStats `json:"live_peers"` // keyed by peer public key
+}
+
+// Manager manages the host WireGuard IPv6 distribution interface, NDP proxy,
+// peer allocation, client config generation, and stale-peer liveness expiration.
+type Manager struct {
+	mu           sync.Mutex
+	store        *store.Store
+	netMgr       *netmgr.Manager
+	dataDir      string
+	lastError    string
+	ndppdCmd     *exec.Cmd
+	activeProxies map[string]string // ip -> parentIface currently proxied via `ip -6 neigh`
+	activeRoutes  map[string]string // cidr -> wgIface currently routed
+	probeDialFn   func(ctx context.Context, srcIP string) (string, error)
+}
+
+func NewManager(st *store.Store, nm *netmgr.Manager, dataDir string) *Manager {
+	return &Manager{
+		store:         st,
+		netMgr:        nm,
+		dataDir:       dataDir,
+		activeProxies: make(map[string]string),
+		activeRoutes:  make(map[string]string),
+	}
+}
+
+// EnsureServerKeys ensures the WireGuard config has a server X25519 key pair.
+func (m *Manager) EnsureServerKeys() (model.WGConfig, error) {
+	cfg := m.store.WGConfig()
+	if cfg.ServerPrivateKey != "" && cfg.ServerPublicKey != "" {
+		return cfg, nil
+	}
+	priv, pub, err := GenerateKeyPair()
+	if err != nil {
+		return model.WGConfig{}, err
+	}
+	return m.store.UpdateWGConfig(func(c *model.WGConfig) error {
+		if c.ServerPrivateKey == "" || c.ServerPublicKey == "" {
+			c.ServerPrivateKey = priv
+			c.ServerPublicKey = pub
+		}
+		return nil
+	})
+}
+
+// FindTool locates a CLI binary via PATH and falls back to standard Linux bin/sbin directories
+// (important under systemd units where /usr/sbin or /sbin may be omitted from PATH).
+func FindTool(name string) (string, bool) {
+	if p, err := exec.LookPath(name); err == nil && p != "" {
+		return p, true
+	}
+	for _, dir := range []string{"/usr/bin", "/usr/sbin", "/sbin", "/bin", "/usr/local/bin", "/usr/local/sbin"} {
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+func findTool(name string) (string, bool) {
+	return FindTool(name)
+}
+
+// InstallPackages installs one or more Linux system packages via the detected package manager.
+func InstallPackages(pkgs ...string) error {
+	if runtime.GOOS != "linux" {
+		return errors.New("仅支持在 Linux 服务器上自动安装系统软件包")
+	}
+	if len(pkgs) == 0 {
+		return nil
+	}
+	if aptBin, ok := FindTool("apt-get"); ok {
+		aptEnv := []string{"DEBIAN_FRONTEND=noninteractive"}
+		if _, err := runCmdEnv(60*time.Second, aptEnv, aptBin, "update", "-qq"); err != nil {
+			return fmt.Errorf("apt-get update 失败: %w", err)
+		}
+		args := append([]string{"install", "-y", "-qq", "-o", "Dpkg::Options::=--force-confold"}, pkgs...)
+		if _, err := runCmdEnv(120*time.Second, aptEnv, aptBin, args...); err != nil {
+			return fmt.Errorf("安装 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if dnfBin, ok := FindTool("dnf"); ok {
+		args := append([]string{"install", "-y", "-q"}, pkgs...)
+		if _, err := runCmd(120*time.Second, dnfBin, args...); err != nil {
+			return fmt.Errorf("dnf 安装 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if yumBin, ok := FindTool("yum"); ok {
+		args := append([]string{"install", "-y", "-q"}, pkgs...)
+		if _, err := runCmd(120*time.Second, yumBin, args...); err != nil {
+			return fmt.Errorf("yum 安装 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if apkBin, ok := FindTool("apk"); ok {
+		args := append([]string{"add", "--no-cache"}, pkgs...)
+		if _, err := runCmd(120*time.Second, apkBin, args...); err != nil {
+			return fmt.Errorf("apk 安装 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	return errors.New("未找到受支持的包管理器 (apt-get/dnf/yum/apk)，请手动安装")
+}
+
+// UninstallPackages removes one or more Linux system packages via the detected package manager.
+func UninstallPackages(pkgs ...string) error {
+	if runtime.GOOS != "linux" {
+		return errors.New("仅支持在 Linux 服务器上自动卸载系统软件包")
+	}
+	if len(pkgs) == 0 {
+		return nil
+	}
+	if aptBin, ok := FindTool("apt-get"); ok {
+		aptEnv := []string{"DEBIAN_FRONTEND=noninteractive"}
+		args := append([]string{"remove", "-y", "-qq"}, pkgs...)
+		if _, err := runCmdEnv(120*time.Second, aptEnv, aptBin, args...); err != nil {
+			return fmt.Errorf("卸载 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if dnfBin, ok := FindTool("dnf"); ok {
+		args := append([]string{"remove", "-y", "-q"}, pkgs...)
+		if _, err := runCmd(120*time.Second, dnfBin, args...); err != nil {
+			return fmt.Errorf("dnf 卸载 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if yumBin, ok := FindTool("yum"); ok {
+		args := append([]string{"remove", "-y", "-q"}, pkgs...)
+		if _, err := runCmd(120*time.Second, yumBin, args...); err != nil {
+			return fmt.Errorf("yum 卸载 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if apkBin, ok := FindTool("apk"); ok {
+		args := append([]string{"del", "--no-cache"}, pkgs...)
+		if _, err := runCmd(120*time.Second, apkBin, args...); err != nil {
+			return fmt.Errorf("apk 卸载 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	return errors.New("未找到受支持的包管理器 (apt-get/dnf/yum/apk)，请手动卸载")
+}
+
+// ClearStaleToolError clears cached missing-tool errors after installing tools.
+func (m *Manager) ClearStaleToolError() {
+	m.mu.Lock()
+	if strings.Contains(m.lastError, "未检测到 wireguard-tools") || strings.Contains(m.lastError, "未安装 ndppd") {
+		m.lastError = ""
+	}
+	m.mu.Unlock()
+}
+
+// StopNDPPD stops any running ndppd daemon managed by the panel.
+func (m *Manager) StopNDPPD() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopNDPPDLocked()
+}
+
+// Status returns live WireGuard tool availability, interface state, and per-peer handshake/traffic stats.
+func (m *Manager) Status() RuntimeStatus {
+	m.mu.Lock()
+	lastErr := m.lastError
+	m.mu.Unlock()
+
+	cfg := m.store.WGConfig()
+	st := RuntimeStatus{
+		Interface: cfg.Interface,
+		LastError: lastErr,
+		LivePeers: make(map[string]PeerLiveStats),
+	}
+	if wgPath, ok := findTool("wg"); ok {
+		st.WGInstalled = true
+		if strings.Contains(st.LastError, "未检测到 wireguard-tools") {
+			st.LastError = ""
+		}
+		if out, err := runCmd(3*time.Second, wgPath, "--version"); err == nil {
+			st.WGVersion = strings.TrimSpace(out)
+		}
+		if runtime.GOOS == "linux" && cfg.Interface != "" {
+			if _, err := runCmd(3*time.Second, "ip", "link", "show", "dev", cfg.Interface); err == nil {
+				st.Running = true
+				if dump, err := runCmd(3*time.Second, wgPath, "show", cfg.Interface, "dump"); err == nil {
+					st.LivePeers = parseWGDump(dump, time.Now())
+				}
+			}
+		}
+	}
+	if _, ok := findTool("ndppd"); ok {
+		st.NDPPDInstalled = true
+	}
+	return st
+}
+
+// Apply reconciles the host WireGuard interface, routes, and NDP proxy rules with Store state.
+func (m *Manager) Apply() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	cfg, err := m.EnsureServerKeys()
+	if err != nil {
+		m.lastError = err.Error()
+		return err
+	}
+
+	if !cfg.Enabled {
+		m.teardownLocked(cfg)
+		m.lastError = ""
+		return nil
+	}
+
+	if !cfg.PrefixProbe.Passed {
+		err := errors.New("未通过完整 IPv6 网段权限检测，拒绝启动 IPv6 WireGuard 分发")
+		m.lastError = err.Error()
+		return err
+	}
+
+	if runtime.GOOS != "linux" {
+		m.lastError = ""
+		return nil
+	}
+
+	wgPath, ok := findTool("wg")
+	if !ok {
+		err = errors.New("未检测到 wireguard-tools (wg 命令)，请前往「系统设置 → 软件管理」安装")
+		m.lastError = err.Error()
+		return err
+	}
+
+	if err := m.netMgr.EnsureKernelForwarding(); err != nil {
+		log.Printf("[wg] forwarding warning: %v", err)
+	}
+	if cfg.ParentInterface != "" {
+		_ = m.netMgr.SetSysctl("net.ipv6.conf."+cfg.ParentInterface+".proxy_ndp", "1")
+		_ = m.netMgr.SetSysctl("net.ipv6.conf.all.proxy_ndp", "1")
+	}
+
+	iface := cfg.Interface
+	if iface == "" {
+		iface = "wg-v6"
+	}
+
+	// Ensure interface exists
+	if _, err := runCmd(5*time.Second, "ip", "link", "show", "dev", iface); err != nil {
+		if _, err := runCmd(5*time.Second, "ip", "link", "add", "dev", iface, "type", "wireguard"); err != nil {
+			m.lastError = err.Error()
+			return fmt.Errorf("创建 WireGuard 网卡 %s 失败: %w", iface, err)
+		}
+	}
+	mtu := cfg.MTU
+	if mtu < 1280 || mtu > 1500 {
+		mtu = 1420
+	}
+	_, _ = runCmd(5*time.Second, "ip", "link", "set", "dev", iface, "mtu", strconv.Itoa(mtu))
+	_, _ = runCmd(5*time.Second, "ip", "-6", "addr", "replace", serverLinkULA, "dev", iface)
+	if _, err := runCmd(5*time.Second, "ip", "link", "set", "up", "dev", iface); err != nil {
+		m.lastError = err.Error()
+		return fmt.Errorf("启动 WireGuard 网卡 %s 失败: %w", iface, err)
+	}
+
+	// Write pure wg-format config (0600) and sync without dropping active peers
+	confText := BuildServerWGConfig(cfg)
+	confPath := filepath.Join(m.dataDir, iface+".conf")
+	if err := os.MkdirAll(m.dataDir, 0o700); err != nil {
+		m.lastError = err.Error()
+		return err
+	}
+	if err := os.WriteFile(confPath, []byte(confText), 0o600); err != nil {
+		m.lastError = err.Error()
+		return err
+	}
+	if _, err := runCmd(5*time.Second, wgPath, "syncconf", iface, confPath); err != nil {
+		m.lastError = err.Error()
+		return fmt.Errorf("应用 wg syncconf 失败: %w", err)
+	}
+
+	// Reconcile routes & NDP proxies
+	desiredRoutes := make(map[string]string)
+	desiredProxies := make(map[string]string)
+	var subnetProxies []string
+
+	for _, p := range cfg.Peers {
+		if !p.Enabled || p.Status != "active" || p.AssignedCIDR == "" {
+			continue
+		}
+		desiredRoutes[p.AssignedCIDR] = iface
+		if prefix, err := netip.ParsePrefix(p.AssignedCIDR); err == nil {
+			if prefix.Bits() == 128 && cfg.ParentInterface != "" {
+				desiredProxies[prefix.Addr().String()] = cfg.ParentInterface
+			} else if prefix.Bits() < 128 && cfg.ParentInterface != "" {
+				subnetProxies = append(subnetProxies, prefix.Masked().String())
+			}
+		}
+	}
+
+	// Remove stale routes
+	for oldCIDR, oldIface := range m.activeRoutes {
+		if _, keep := desiredRoutes[oldCIDR]; !keep {
+			_, _ = runCmd(3*time.Second, "ip", "-6", "route", "del", oldCIDR, "dev", oldIface)
+			delete(m.activeRoutes, oldCIDR)
+		}
+	}
+	// Apply desired routes
+	for cidr, targetIface := range desiredRoutes {
+		_, _ = runCmd(3*time.Second, "ip", "-6", "route", "replace", cidr, "dev", targetIface)
+		m.activeRoutes[cidr] = targetIface
+	}
+
+	// Remove stale single-IP NDP proxies
+	for oldIP, oldDev := range m.activeProxies {
+		if _, keep := desiredProxies[oldIP]; !keep {
+			_, _ = runCmd(3*time.Second, "ip", "-6", "neigh", "del", "proxy", oldIP, "dev", oldDev)
+			delete(m.activeProxies, oldIP)
+		}
+	}
+	// Apply desired single-IP NDP proxies
+	for ipStr, dev := range desiredProxies {
+		_, _ = runCmd(3*time.Second, "ip", "-6", "neigh", "replace", "proxy", ipStr, "dev", dev)
+		m.activeProxies[ipStr] = dev
+	}
+
+	// Manage ndppd if subnet prefixes (< /128) are delegated
+	var warnMsg string
+	if len(subnetProxies) > 0 && cfg.ParentInterface != "" {
+		if err := m.syncNDPPDLocked(cfg.ParentInterface, subnetProxies); err != nil {
+			warnMsg = err.Error()
+		}
+	} else {
+		m.stopNDPPDLocked()
+	}
+
+	m.lastError = warnMsg
+	if warnMsg != "" {
+		return errors.New(warnMsg)
+	}
+	return nil
+}
+
+// Cleanup tears down the WireGuard interface, NDP proxies, and ndppd during uninstall.
+func (m *Manager) Cleanup() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cfg := m.store.WGConfig()
+	m.teardownLocked(cfg)
+}
+
+func (m *Manager) teardownLocked(cfg model.WGConfig) {
+	m.stopNDPPDLocked()
+	if runtime.GOOS != "linux" {
+		return
+	}
+	for ipStr, dev := range m.activeProxies {
+		_, _ = runCmd(3*time.Second, "ip", "-6", "neigh", "del", "proxy", ipStr, "dev", dev)
+	}
+	m.activeProxies = make(map[string]string)
+
+	// Also clean any persisted /128 proxies even after restart
+	if cfg.ParentInterface != "" {
+		for _, p := range cfg.Peers {
+			if pref, err := netip.ParsePrefix(p.AssignedCIDR); err == nil && pref.Bits() == 128 {
+				_, _ = runCmd(3*time.Second, "ip", "-6", "neigh", "del", "proxy", pref.Addr().String(), "dev", cfg.ParentInterface)
+			}
+		}
+	}
+	for cidr, dev := range m.activeRoutes {
+		_, _ = runCmd(3*time.Second, "ip", "-6", "route", "del", cidr, "dev", dev)
+	}
+	m.activeRoutes = make(map[string]string)
+
+	if cfg.Interface != "" {
+		_, _ = runCmd(5*time.Second, "ip", "link", "del", "dev", cfg.Interface)
+	}
+}
+
+func (m *Manager) syncNDPPDLocked(parentIface string, subnets []string) error {
+	ndppdBin, ok := findTool("ndppd")
+	if !ok {
+		return errors.New("已分发子网段 (< /128)，但本机未安装 ndppd，请前往「系统设置 → 软件管理」安装")
+	}
+	var b strings.Builder
+	b.WriteString("route-ttl 30000\n")
+	b.WriteString(fmt.Sprintf("proxy %s {\n", parentIface))
+	b.WriteString("    router yes\n")
+	b.WriteString("    timeout 500\n")
+	b.WriteString("    ttl 30000\n")
+	for _, sub := range subnets {
+		b.WriteString(fmt.Sprintf("    rule %s {\n        static\n    }\n", sub))
+	}
+	b.WriteString("}\n")
+
+	confPath := filepath.Join(m.dataDir, "ndppd.conf")
+	if err := os.WriteFile(confPath, []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	m.stopNDPPDLocked()
+	cmd := exec.Command(ndppdBin, "-c", confPath)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动 ndppd 失败: %w", err)
+	}
+	m.ndppdCmd = cmd
+	go func(c *exec.Cmd) { _ = c.Wait() }(cmd)
+	return nil
+}
+
+func (m *Manager) stopNDPPDLocked() {
+	if m.ndppdCmd != nil && m.ndppdCmd.Process != nil {
+		_ = m.ndppdCmd.Process.Kill()
+		m.ndppdCmd = nil
+	}
+	if runtime.GOOS == "linux" && m.dataDir != "" {
+		_, _ = runCmd(3*time.Second, "pkill", "-f", filepath.Join(m.dataDir, "ndppd.conf"))
+	}
+}
+
+// SyncLiveness reads live WireGuard handshake timestamps, persists progress, and
+// automatically expires (revokes) any active peer inactive longer than StaleDays (default 3 days).
+func (m *Manager) SyncLiveness(now time.Time) int {
+	cfg := m.store.WGConfig()
+	if len(cfg.Peers) == 0 {
+		return 0
+	}
+
+	var liveMap map[string]PeerLiveStats
+	if runtime.GOOS == "linux" && cfg.Enabled && cfg.Interface != "" {
+		if wgPath, ok := findTool("wg"); ok {
+			if dump, err := runCmd(3*time.Second, wgPath, "show", cfg.Interface, "dump"); err == nil {
+				liveMap = parseWGDump(dump, now)
+			}
+		}
+	}
+
+	expiredCount := 0
+	changed := false
+	staleLimit := time.Duration(cfg.StaleDays) * 24 * time.Hour
+
+	_, err := m.store.UpdateWGConfig(func(c *model.WGConfig) error {
+		for i := range c.Peers {
+			p := &c.Peers[i]
+			if live, ok := liveMap[p.PublicKey]; ok && live.LatestHandshake > 0 {
+				hsTime := time.Unix(live.LatestHandshake, 0).UTC()
+				if hsTime.After(p.LastHandshakeAt) {
+					// Persist if first handshake or advanced by >= 5 minutes
+					if p.LastHandshakeAt.IsZero() || hsTime.Sub(p.LastHandshakeAt) >= 5*time.Minute {
+						p.LastHandshakeAt = hsTime
+						changed = true
+					}
+				}
+			}
+
+			if !p.Enabled || p.Status != "active" || staleLimit <= 0 {
+				continue
+			}
+			ref := p.LastHandshakeAt
+			if ref.IsZero() {
+				ref = p.CreatedAt
+			}
+			if !ref.IsZero() && now.Sub(ref) > staleLimit {
+				p.Enabled = false
+				p.Status = "expired"
+				p.ExpiredAt = now.UTC()
+				expiredCount++
+				changed = true
+				log.Printf("[wg] peer %q (%s) expired after %d days of inactivity", p.Name, p.AssignedCIDR, c.StaleDays)
+			}
+		}
+		if !changed {
+			return errNoChange
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errNoChange) {
+		log.Printf("[wg] SyncLiveness persist warning: %v", err)
+	}
+	if expiredCount > 0 && cfg.Enabled {
+		if err := m.Apply(); err != nil {
+			log.Printf("[wg] SyncLiveness apply warning: %v", err)
+		}
+	}
+	return expiredCount
+}
+
+var errNoChange = errors.New("no change")
+
+// BuildServerWGConfig generates the pure `wg syncconf` compatible configuration text.
+// For reverse-mode peers (where the host behind outbound-only NAT IPv4 initiates to the peer),
+// Endpoint and PersistentKeepalive are emitted on the server side.
+func BuildServerWGConfig(cfg model.WGConfig) string {
+	var b strings.Builder
+	b.WriteString("[Interface]\n")
+	b.WriteString(fmt.Sprintf("PrivateKey = %s\n", cfg.ServerPrivateKey))
+	b.WriteString(fmt.Sprintf("ListenPort = %d\n", cfg.ListenPort))
+	for _, p := range cfg.Peers {
+		if !p.Enabled || p.Status != "active" || p.PublicKey == "" || p.AssignedCIDR == "" {
+			continue
+		}
+		b.WriteString("\n[Peer]\n")
+		b.WriteString(fmt.Sprintf("PublicKey = %s\n", p.PublicKey))
+		if p.PresharedKey != "" {
+			b.WriteString(fmt.Sprintf("PresharedKey = %s\n", p.PresharedKey))
+		}
+		if ep := strings.TrimSpace(p.PeerEndpoint); ep != "" && (p.ConnectMode == model.WGConnectReverse || p.NegotiatedVia == "reverse_ipv4") {
+			port := p.PeerPort
+			if port <= 0 || port > 65535 {
+				port = 51820
+			}
+			b.WriteString(fmt.Sprintf("Endpoint = %s\n", FormatEndpoint(ep, port)))
+			b.WriteString("PersistentKeepalive = 25\n")
+		}
+		b.WriteString(fmt.Sprintf("AllowedIPs = %s\n", p.AssignedCIDR))
+	}
+	return b.String()
+}
+
+// HasOutboundIPv4 reports whether this Linux host has a default IPv4 route (even if NAT).
+func HasOutboundIPv4() bool {
+	if runtime.GOOS != "linux" {
+		return true
+	}
+	out, err := runCmd(3*time.Second, "ip", "-4", "route", "show", "default")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// IsPublicIPv4 reports whether addr is a globally routable public IPv4 address
+// (excluding RFC1918 private, CGNAT 100.64.0.0/10, loopback, link-local, multicast, etc.).
+func IsPublicIPv4(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return false
+	}
+	b := addr.As4()
+	if b[0] == 0 || b[0] == 10 || b[0] == 127 || b[0] >= 224 {
+		return false
+	}
+	if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+		return false // CGNAT RFC 6598 (common on NAT VPS)
+	}
+	if b[0] == 169 && b[1] == 254 {
+		return false
+	}
+	if b[0] == 172 && b[1] >= 16 && b[1] <= 31 {
+		return false
+	}
+	if b[0] == 192 && b[1] == 168 {
+		return false
+	}
+	return true
+}
+
+// IsPrivateOrNATIPv4 reports whether endpoint's host part is a non-public IPv4 address.
+func IsPrivateOrNATIPv4(endpoint string) bool {
+	host := extractEndpointHost(endpoint)
+	if a, err := netip.ParseAddr(host); err == nil && a.Unmap().Is4() {
+		return !IsPublicIPv4(a)
+	}
+	return false
+}
+
+func extractEndpointHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Unmap().String()
+	}
+	if strings.HasPrefix(s, "[") {
+		if end := strings.Index(s, "]"); end > 1 {
+			return s[1:end]
+		}
+	}
+	if idx := strings.LastIndex(s, ":"); idx > 0 && strings.Count(s, ":") == 1 {
+		return s[:idx]
+	}
+	return s
+}
+
+// FormatEndpoint normalizes any user-provided WireGuard endpoint:
+// - "" -> "<SERVER_IP>:<listenPort>"
+// - "1.2.3.4" -> "1.2.3.4:<listenPort>"
+// - "1.2.3.4:23456" (NAT mapped external UDP port) -> "1.2.3.4:23456"
+// - "2401:b60::2" (bare IPv6) -> "[2401:b60::2]:<listenPort>"
+// - "[2401:b60::2]" -> "[2401:b60::2]:<listenPort>"
+// - "[2401:b60::2]:23456" -> "[2401:b60::2]:23456"
+// - "wg.example.com" / "wg.example.com:23456" -> preserves explicit port or appends :<listenPort>
+func FormatEndpoint(raw string, listenPort int) string {
+	s := strings.TrimSpace(raw)
+	if listenPort <= 0 || listenPort > 65535 {
+		listenPort = 51820
+	}
+	if s == "" {
+		return fmt.Sprintf("<SERVER_IP>:%d", listenPort)
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		a = a.Unmap()
+		if a.Is6() {
+			return fmt.Sprintf("[%s]:%d", a.String(), listenPort)
+		}
+		return fmt.Sprintf("%s:%d", a.String(), listenPort)
+	}
+	if strings.HasPrefix(s, "[") {
+		if end := strings.Index(s, "]"); end > 1 {
+			inner := s[1:end]
+			rest := strings.TrimSpace(s[end+1:])
+			if strings.HasPrefix(rest, ":") && len(rest) > 1 {
+				return fmt.Sprintf("[%s]%s", inner, rest)
+			}
+			return fmt.Sprintf("[%s]:%d", inner, listenPort)
+		}
+	}
+	if idx := strings.LastIndex(s, ":"); idx > 0 && strings.Count(s, ":") == 1 {
+		host := strings.TrimSpace(s[:idx])
+		port := strings.TrimSpace(s[idx+1:])
+		if host != "" && port != "" {
+			return host + ":" + port
+		}
+	}
+	return fmt.Sprintf("%s:%d", s, listenPort)
+}
+
+// AllocatePeerRange allocates the next available /128 IP or child subnet from parentCIDR
+// without colliding with gateways, host primary IPs, managed IPs, or existing WG peers.
+func AllocatePeerRange(parentCIDR string, prefixLen int, excludeIPs []string, existingPeers []model.WGPeer) (assignedCIDR, clientIP string, err error) {
+	parent, err := netip.ParsePrefix(strings.TrimSpace(parentCIDR))
+	if err != nil || !parent.Addr().Is6() {
+		return "", "", errors.New("无效的父 IPv6 网段")
+	}
+	parent = parent.Masked()
+	if prefixLen == 0 {
+		prefixLen = 128
+	}
+	if prefixLen <= parent.Bits() || prefixLen > 128 {
+		return "", "", fmt.Errorf("分配掩码必须大于父网段 /%d 且不超过 /128", parent.Bits())
+	}
+
+	occupied := make([]netip.Prefix, 0, len(excludeIPs)+len(existingPeers))
+	for _, s := range excludeIPs {
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Is6() {
+			occupied = append(occupied, netip.PrefixFrom(a.Unmap(), 128))
+		}
+	}
+	for _, p := range existingPeers {
+		if pref, err := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); err == nil {
+			occupied = append(occupied, pref.Masked())
+		}
+	}
+
+	overlapsOccupied := func(cand netip.Prefix) bool {
+		for _, occ := range occupied {
+			if cand.Overlaps(occ) {
+				return true
+			}
+		}
+		return false
+	}
+
+	baseInt := ipv6ToBigInt(parent.Addr())
+
+	if prefixLen == 128 {
+		hostBits := 128 - parent.Bits()
+		maxHosts := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
+		startOff := big.NewInt(0x1000)
+		if startOff.Cmp(maxHosts) >= 0 {
+			startOff = big.NewInt(2)
+		}
+		for step := int64(0); step < 65536; step++ {
+			off := new(big.Int).Add(startOff, big.NewInt(step))
+			if off.Cmp(maxHosts) >= 0 {
+				break
+			}
+			ip := bigIntToIPv6(new(big.Int).Add(baseInt, off))
+			if !parent.Contains(ip) {
+				break
+			}
+			cand := netip.PrefixFrom(ip, 128)
+			if !overlapsOccupied(cand) {
+				return cand.String(), ip.String(), nil
+			}
+		}
+		return "", "", errors.New("父网段内无可用 /128 地址")
+	}
+
+	subBits := prefixLen - parent.Bits()
+	if subBits > 30 {
+		subBits = 30
+	}
+	maxSubs := int64(1) << uint(subBits)
+	shift := uint(128 - prefixLen)
+	stepSize := new(big.Int).Lsh(big.NewInt(1), shift)
+
+	for idx := int64(1); idx < maxSubs && idx < 65536; idx++ {
+		subBase := new(big.Int).Add(baseInt, new(big.Int).Mul(stepSize, big.NewInt(idx)))
+		subAddr := bigIntToIPv6(subBase)
+		cand := netip.PrefixFrom(subAddr, prefixLen).Masked()
+		if !parent.Contains(subAddr) {
+			break
+		}
+		if !overlapsOccupied(cand) {
+			cIP := bigIntToIPv6(new(big.Int).Add(subBase, big.NewInt(1)))
+			return cand.String(), cIP.String(), nil
+		}
+	}
+	return "", "", fmt.Errorf("父网段 %s 内无可用 /%d 子网", parent.String(), prefixLen)
+}
+
+// BuildClientConfig renders a complete client `wg-v6.conf` that ONLY routes IPv6
+// and applies the chosen priority mode (deprecated / preferred / inbound_only)
+// and connection direction (forward or reverse).
+func BuildClientConfig(cfg model.WGConfig, peer model.WGPeer, overridePrivateKey string) (string, error) {
+	return BuildClientConfigWithEndpoint(cfg, peer, overridePrivateKey, "", false)
+}
+
+// BuildClientConfigWithEndpoint allows overriding endpoint/reverse behavior (used by auto-negotiation).
+func BuildClientConfigWithEndpoint(cfg model.WGConfig, peer model.WGPeer, overridePrivateKey, overrideEndpoint string, forceReverse bool) (string, error) {
+	priv := overridePrivateKey
+	if priv == "" {
+		priv = peer.PrivateKey
+	}
+	if priv == "" {
+		priv = "<CLIENT_PRIVATE_KEY>"
+	}
+	if cfg.ServerPublicKey == "" {
+		return "", errors.New("服务端 WireGuard 公钥尚未初始化")
+	}
+
+	isReverse := forceReverse || peer.ConnectMode == model.WGConnectReverse || peer.NegotiatedVia == "reverse_ipv4"
+	endpoint := ""
+	if !isReverse {
+		epRaw := overrideEndpoint
+		if epRaw == "" {
+			epRaw = cfg.Endpoint
+		}
+		endpoint = FormatEndpoint(epRaw, cfg.ListenPort)
+	}
+
+	assignedPrefix, err := netip.ParsePrefix(peer.AssignedCIDR)
+	if err != nil {
+		return "", fmt.Errorf("无效分配网段 %q: %w", peer.AssignedCIDR, err)
+	}
+	clientIP := peer.ClientIP
+	if clientIP == "" {
+		clientIP = assignedPrefix.Addr().String()
+	}
+	addrWithMask := fmt.Sprintf("%s/%d", clientIP, assignedPrefix.Bits())
+
+	mtu := cfg.MTU
+	if mtu < 1280 || mtu > 1500 {
+		mtu = 1420
+	}
+
+	prio := peer.Priority
+	if prio == "" {
+		prio = model.WGPriorityAuto
+	}
+
+	// If connecting over IPv6 endpoint, pin a host /128 route via native gateway to prevent routing loops.
+	var outerIPv6Host string
+	if !isReverse {
+		epHost := extractEndpointHost(endpoint)
+		if a, err := netip.ParseAddr(epHost); err == nil && a.Unmap().Is6() {
+			outerIPv6Host = a.Unmap().String()
+		}
+	}
+
+	postUp, preDown := buildClientRoutingHooks(addrWithMask, assignedPrefix.String(), prio, outerIPv6Host)
+
+	modeDesc := "forward (对端连本机)"
+	if isReverse {
+		modeDesc = "reverse (本机主动连对端)"
+	}
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("# V6Forge IPv6 WireGuard Peer: %s\n", peer.Name))
+	b.WriteString(fmt.Sprintf("# Assigned IPv6: %s | Priority: %s | Mode: %s | IPv6-Only\n", peer.AssignedCIDR, prio, modeDesc))
+	b.WriteString("[Interface]\n")
+	b.WriteString(fmt.Sprintf("PrivateKey = %s\n", priv))
+	b.WriteString(fmt.Sprintf("Address = %s\n", addrWithMask))
+	if isReverse {
+		listenPort := peer.PeerPort
+		if listenPort <= 0 || listenPort > 65535 {
+			listenPort = 51820
+		}
+		b.WriteString(fmt.Sprintf("ListenPort = %d\n", listenPort))
+	}
+	b.WriteString(fmt.Sprintf("MTU = %d\n", mtu))
+	b.WriteString("Table = off\n")
+	b.WriteString(fmt.Sprintf("PostUp = %s\n", postUp))
+	b.WriteString(fmt.Sprintf("PreDown = %s\n", preDown))
+	b.WriteString("\n[Peer]\n")
+	b.WriteString(fmt.Sprintf("PublicKey = %s\n", cfg.ServerPublicKey))
+	if peer.PresharedKey != "" {
+		b.WriteString(fmt.Sprintf("PresharedKey = %s\n", peer.PresharedKey))
+	}
+	if !isReverse {
+		b.WriteString(fmt.Sprintf("Endpoint = %s\n", endpoint))
+	}
+	b.WriteString("AllowedIPs = ::/0\n")
+	if !isReverse {
+		b.WriteString("PersistentKeepalive = 25\n")
+	}
+	return b.String(), nil
+}
+
+func buildClientRoutingHooks(addrWithMask, assignedCIDR string, prio model.WGPriorityMode, outerIPv6Host string) (postUp, preDown string) {
+	tbl := clientRouteTableID
+	var pinUp, pinDown string
+	if outerIPv6Host != "" {
+		// Pin outer WG IPv6 endpoint to native gateway before adding WG default route (prevents routing loops).
+		pinUp = fmt.Sprintf(
+			"ORIG=$(ip -6 route get %s 2>/dev/null | head -n1); "+
+				"DEV=$(echo \"$ORIG\" | awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1);exit}}'); "+
+				"GW=$(echo \"$ORIG\" | awk '{for(i=1;i<=NF;i++) if($i==\"via\"){print $(i+1);exit}}'); "+
+				"[ -n \"$DEV\" ] && [ \"$DEV\" != \"%%i\" ] && { [ -n \"$GW\" ] && ip -6 route replace %s/128 via \"$GW\" dev \"$DEV\" || ip -6 route replace %s/128 dev \"$DEV\"; } || true; ",
+			outerIPv6Host, outerIPv6Host, outerIPv6Host,
+		)
+		pinDown = fmt.Sprintf("ip -6 route del %s/128 2>/dev/null || true; ", outerIPv6Host)
+	}
+
+	switch prio {
+	case model.WGPriorityAuto:
+		// Auto-detect native IPv6 at interface up:
+		// if a non-%i default IPv6 route exists -> deprecated (preferred_lft 0 + metric 2048);
+		// otherwise (IPv4-only host) -> preferred (metric 50, normal source address).
+		postUp = pinUp + fmt.Sprintf(
+			"ip -6 route replace default dev %%i table %d; "+
+				"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 rule add from %s lookup %d priority 1000; "+
+				"if ip -6 route show default 2>/dev/null | grep -vq \"dev %%i\"; then "+
+				"ip -6 addr change %s dev %%i preferred_lft 0; ip -6 route replace default dev %%i metric 2048; "+
+				"else ip -6 route replace default dev %%i metric 50; fi",
+			tbl, assignedCIDR, tbl, assignedCIDR, tbl, addrWithMask,
+		)
+		preDown = pinDown + fmt.Sprintf(
+			"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i table %d 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i metric 50 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i metric 2048 2>/dev/null || true",
+			assignedCIDR, tbl, tbl,
+		)
+	case model.WGPriorityPreferred:
+		postUp = pinUp + fmt.Sprintf(
+			"ip -6 route replace default dev %%i table %d; "+
+				"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 rule add from %s lookup %d priority 1000; "+
+				"ip -6 route replace default dev %%i metric 50",
+			tbl, assignedCIDR, tbl, assignedCIDR, tbl,
+		)
+		preDown = pinDown + fmt.Sprintf(
+			"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i table %d 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i metric 50 2>/dev/null || true",
+			assignedCIDR, tbl, tbl,
+		)
+	case model.WGPriorityInboundOnly:
+		postUp = pinUp + fmt.Sprintf(
+			"ip -6 addr change %s dev %%i preferred_lft 0; "+
+				"ip -6 route replace default dev %%i table %d; "+
+				"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 rule add from %s lookup %d priority 1000",
+			addrWithMask, tbl, assignedCIDR, tbl, assignedCIDR, tbl,
+		)
+		preDown = pinDown + fmt.Sprintf(
+			"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i table %d 2>/dev/null || true",
+			assignedCIDR, tbl, tbl,
+		)
+	default:
+		postUp = pinUp + fmt.Sprintf(
+			"ip -6 addr change %s dev %%i preferred_lft 0; "+
+				"ip -6 route replace default dev %%i table %d; "+
+				"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 rule add from %s lookup %d priority 1000; "+
+				"ip -6 route replace default dev %%i metric 2048",
+			addrWithMask, tbl, assignedCIDR, tbl, assignedCIDR, tbl,
+		)
+		preDown = pinDown + fmt.Sprintf(
+			"ip -6 rule del from %s lookup %d 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i table %d 2>/dev/null || true; "+
+				"ip -6 route del default dev %%i metric 2048 2>/dev/null || true",
+			assignedCIDR, tbl, tbl,
+		)
+	}
+	return postUp, preDown
+}
+
+// OfflineClientUninstallCommand returns a concise command to cleanly uninstall wg-v6 on any peer.
+func OfflineClientUninstallCommand() string {
+	return `sudo wg-v6-uninstall 2>/dev/null || sudo bash -c 'wg-quick down wg-v6 2>/dev/null; ip link del wg-v6 2>/dev/null; ip -6 route flush table 51820 2>/dev/null; rm -f /etc/wireguard/wg-v6.*'`
+}
+
+// BuildClientUninstallScript generates a full bash script that tears down wg-v6 on the remote peer,
+// cleans up all policy routing and config files, and optionally notifies the panel to unenroll the peer.
+func BuildClientUninstallScript(panelBaseURL, token string) string {
+	base := strings.TrimRight(strings.TrimSpace(panelBaseURL), "/")
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "请使用 root 权限运行 (sudo bash)"
+  exit 1
+fi
+
+PANEL_URL=%q
+AUTH_TOKEN=%q
+WG_IFACE="wg-v6"
+CONF_FILE="/etc/wireguard/${WG_IFACE}.conf"
+KEY_FILE="/etc/wireguard/${WG_IFACE}.key"
+
+PUB_KEY=""
+if command -v wg >/dev/null 2>&1; then
+  if [[ -s "${KEY_FILE}" ]]; then
+    PUB_KEY="$(wg pubkey < "${KEY_FILE}" 2>/dev/null || true)"
+  elif [[ -s "${CONF_FILE}" ]]; then
+    PRIV_TMP="$(awk -F'= ' '/^PrivateKey = /{print $2; exit}' "${CONF_FILE}" | tr -d '[:space:]')"
+    if [[ -n "${PRIV_TMP}" ]]; then
+      PUB_KEY="$(printf '%%s\n' "${PRIV_TMP}" | wg pubkey 2>/dev/null || true)"
+    fi
+  fi
+fi
+
+echo "[1/3] 停止并禁用 WireGuard IPv6 隧道 (${WG_IFACE})..."
+wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+ip link del dev "${WG_IFACE}" >/dev/null 2>&1 || true
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl disable "wg-quick@${WG_IFACE}" >/dev/null 2>&1 || true
+fi
+
+echo "[2/3] 清理策略路由表 (table 51820) 与本地配置文件..."
+while read -r pref; do
+  [[ -n "${pref}" ]] && ip -6 rule del pref "${pref}" >/dev/null 2>&1 || true
+done < <(ip -6 rule show 2>/dev/null | awk '/lookup 51820/{gsub(":", "", $1); print $1}')
+ip -6 route flush table 51820 >/dev/null 2>&1 || true
+rm -f "${CONF_FILE}" "${KEY_FILE}" /usr/local/bin/wg-v6-uninstall
+
+echo "[3/3] 通知面板移除本节点..."
+if [[ -n "${PANEL_URL}" && -n "${AUTH_TOKEN}" && -n "${PUB_KEY}" ]] && command -v curl >/dev/null 2>&1; then
+  PAYLOAD="$(printf '{"token":"%%s","public_key":"%%s"}' "${AUTH_TOKEN}" "${PUB_KEY}")"
+  if curl -fsS --max-time 8 -X POST -H 'Content-Type: application/json' -d "${PAYLOAD}" "${PANEL_URL}/api/wg/unenroll" >/dev/null 2>&1; then
+    echo "已同步通知面板清理服务端节点与 NDP 代理。"
+  else
+    echo "提示：未能连接面板同步清理（可能已被管理员删除或网络不可达），本机已彻底清理完成。"
+  fi
+else
+  echo "本机清理完成。"
+fi
+
+echo "=================================================="
+echo " IPv6 WireGuard (${WG_IFACE}) 卸载完成！"
+echo "=================================================="
+`, base, token)
+}
+
+// BuildPeerInstallScript creates a ready-to-run self-contained offline bash installation script
+// for a pre-created peer (works for both forward and reverse modes with zero panel reachability needed).
+func BuildPeerInstallScript(cfg model.WGConfig, peer model.WGPeer) (string, error) {
+	clientConf, err := BuildClientConfig(cfg, peer, "")
+	if err != nil {
+		return "", err
+	}
+	wgIface := "wg-v6"
+	reverseNote := ""
+	if peer.ConnectMode == model.WGConnectReverse || peer.NegotiatedVia == "reverse_ipv4" {
+		port := peer.PeerPort
+		if port <= 0 {
+			port = 51820
+		}
+		reverseNote = fmt.Sprintf("\necho \" 反向模式: 请确保本机防火墙/安全组已放行 UDP %d，服务端将主动连接本机\"", port)
+	}
+	localUninstall := BuildClientUninstallScript("", "")
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "请使用 root 权限运行 (sudo bash)"
+  exit 1
+fi
+
+install_wg_tools() {
+  if command -v wg >/dev/null 2>&1 && command -v wg-quick >/dev/null 2>&1; then
+    echo "[1/3] wireguard-tools 已安装，跳过。"
+    return 0
+  fi
+  echo "[1/3] 正在安装 wireguard-tools..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq wireguard-tools iproute2
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q wireguard-tools iproute
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q wireguard-tools iproute
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache wireguard-tools iproute2
+  else
+    echo "无法自动安装 wireguard-tools，请手动安装后重试"
+    exit 1
+  fi
+}
+
+install_wg_tools
+
+echo "[2/3] 写入 /etc/wireguard/%s.conf ..."
+mkdir -p /etc/wireguard
+chmod 700 /etc/wireguard
+cat >"/etc/wireguard/%s.conf" <<'EOF_WG_CONF'
+%sEOF_WG_CONF
+chmod 600 "/etc/wireguard/%s.conf"
+
+cat >/usr/local/bin/wg-v6-uninstall <<'EOF_WG_UNINSTALL'
+%sEOF_WG_UNINSTALL
+chmod 755 /usr/local/bin/wg-v6-uninstall
+
+echo "[3/3] 启动 WireGuard IPv6 隧道并设置开机自启..."
+wg-quick down %s >/dev/null 2>&1 || true
+wg-quick up %s
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable "wg-quick@%s" >/dev/null 2>&1 || true
+fi
+
+echo "=================================================="
+echo " IPv6 WireGuard 接入完成！"
+echo " 分配地址: %s"
+echo " 优先模式: %s"
+echo " 查看状态: wg show %s"
+echo " 一键卸载: sudo wg-v6-uninstall"%s
+echo "=================================================="
+`, wgIface, wgIface, clientConf, wgIface, localUninstall, wgIface, wgIface, wgIface, peer.AssignedCIDR, peer.Priority, wgIface, reverseNote), nil
+}
+
+// BuildEnrollBootstrapScript generates the intelligent 3-stage auto-negotiation bootstrap script.
+// Works through Cloudflare Orange Cloud (https://xxx.xx) or direct panel IP:port.
+// Negotiation order:
+//   1) Forward IPv4 (peer -> server public/NAT-mapped IPv4)
+//   2) Forward IPv6 (peer -> server [primary IPv6]:port, with outer /128 route pin)
+//   3) Reverse IPv4 (server outbound NAT IPv4 -> peer public IPv4:peerPort)
+// If all candidates fail, outputs a step-by-step diagnostic report explaining the exact cause.
+func BuildEnrollBootstrapScript(panelBaseURL, authToken, peerName string, priority model.WGPriorityMode, prefixLen int, connectMode model.WGConnectMode, peerPort int, fixedPrivKey string) string {
+	base := strings.TrimRight(strings.TrimSpace(panelBaseURL), "/")
+	if priority == "" {
+		priority = model.WGPriorityAuto
+	}
+	if prefixLen <= 0 {
+		prefixLen = 128
+	}
+	if connectMode == "" {
+		connectMode = model.WGConnectAuto
+	}
+	if peerPort <= 0 || peerPort > 65535 {
+		peerPort = 51820
+	}
+	localUninstall := BuildClientUninstallScript(base, authToken)
+	return fmt.Sprintf(`#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "请使用 root 权限运行 (sudo bash)"
+  exit 1
+fi
+
+PANEL_URL=%q
+AUTH_TOKEN=%q
+REQ_NAME=%q
+REQ_PRIORITY=%q
+REQ_PREFIX=%d
+REQ_MODE=%q
+PEER_PORT=%d
+FIXED_PRIV_KEY=%q
+WG_IFACE="wg-v6"
+CONF_FILE="/etc/wireguard/${WG_IFACE}.conf"
+KEY_FILE="/etc/wireguard/${WG_IFACE}.key"
+
+if [[ -z "${REQ_NAME}" ]]; then
+  REQ_NAME="$(hostname -s 2>/dev/null || hostname || echo node)"
+fi
+REQ_NAME="$(printf '%%s' "${REQ_NAME}" | tr -cd 'A-Za-z0-9._-')"
+if [[ -z "${REQ_NAME}" ]]; then
+  REQ_NAME="node"
+fi
+
+if ! command -v wg >/dev/null 2>&1 || ! command -v wg-quick >/dev/null 2>&1; then
+  echo "[1/4] 正在安装 wireguard-tools..."
+  if command -v apt-get >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y -qq wireguard-tools iproute2 curl
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y -q wireguard-tools iproute curl
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y -q wireguard-tools iproute curl
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache wireguard-tools iproute2 curl
+  else
+    echo "请先手动安装 wireguard-tools 后重试"
+    exit 1
+  fi
+else
+  echo "[1/4] wireguard-tools 已安装，跳过。"
+fi
+
+echo "[2/4] 准备 WireGuard 密钥并探测本机网络能力..."
+mkdir -p /etc/wireguard
+chmod 700 /etc/wireguard
+if [[ -n "${FIXED_PRIV_KEY}" ]]; then
+  PRIV_KEY="${FIXED_PRIV_KEY}"
+  printf '%%s\n' "${PRIV_KEY}" >"${KEY_FILE}"
+  chmod 600 "${KEY_FILE}"
+elif [[ -s "${KEY_FILE}" ]]; then
+  PRIV_KEY="$(cat "${KEY_FILE}")"
+else
+  PRIV_KEY="$(wg genkey)"
+  printf '%%s\n' "${PRIV_KEY}" >"${KEY_FILE}"
+  chmod 600 "${KEY_FILE}"
+fi
+PUB_KEY="$(printf '%%s\n' "${PRIV_KEY}" | wg pubkey)"
+
+cat >/usr/local/bin/wg-v6-uninstall <<'EOF_WG_UNINSTALL'
+%sEOF_WG_UNINSTALL
+chmod 755 /usr/local/bin/wg-v6-uninstall
+
+detect_public_ipv4() {
+  local ip=""
+  for url in "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://ifconfig.me/ip"; do
+    ip="$(curl -4fsS --max-time 3 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      echo "${ip}"
+      return 0
+    fi
+  done
+  return 0
+}
+
+has_native_ipv6() {
+  ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1
+}
+
+HAS_NATIVE_V6=0
+if has_native_ipv6; then HAS_NATIVE_V6=1; fi
+MY_PUB_V4="$(detect_public_ipv4)"
+
+echo "[3/4] 向面板控制面 (${PANEL_URL}) 申请 IPv6 与协商参数..."
+PAYLOAD="$(printf '{"token":"%%s","name":"%%s","public_key":"%%s","priority":"%%s","prefix_len":%%d,"connect_mode":"%%s","peer_port":%%d,"format":"negotiate"}' \
+  "${AUTH_TOKEN}" "${REQ_NAME}" "${PUB_KEY}" "${REQ_PRIORITY}" "${REQ_PREFIX}" "${REQ_MODE}" "${PEER_PORT}")"
+
+RESP_FILE="$(mktemp)"
+trap 'rm -f "${RESP_FILE}"' EXIT
+HTTP_CODE="$(curl -sS -o "${RESP_FILE}" -w '%%{http_code}' -X POST \
+  -H 'Content-Type: application/json' \
+  -d "${PAYLOAD}" \
+  "${PANEL_URL}/api/wg/enroll")"
+
+if [[ "${HTTP_CODE}" != "200" ]]; then
+  echo "向面板申请失败 (HTTP ${HTTP_CODE}):"
+  cat "${RESP_FILE}"
+  echo ""
+  exit 1
+fi
+
+get_kv() {
+  awk -F= -v k="$1" '$1==k {sub(/^[^=]*=/, ""); print; exit}' "${RESP_FILE}"
+}
+
+ASSIGNED_CIDR="$(get_kv ASSIGNED_CIDR)"
+ADDR_WITH_MASK="$(get_kv ADDR_WITH_MASK)"
+SERVER_PUBKEY="$(get_kv SERVER_PUBKEY)"
+PSK="$(get_kv PSK)"
+MTU_VAL="$(get_kv MTU)"
+PRIO_MODE="$(get_kv PRIORITY)"
+SERVER_V4_EP="$(get_kv SERVER_V4_EP)"
+SERVER_V6_EP="$(get_kv SERVER_V6_EP)"
+SERVER_V6_HOST="$(get_kv SERVER_V6_HOST)"
+SERVER_IS_NAT_V4="$(get_kv SERVER_IS_NAT_V4)"
+SERVER_HAS_OUT_V4="$(get_kv SERVER_HAS_OUT_V4)"
+NEG_MODE="$(get_kv CONNECT_MODE)"
+[[ -z "${MTU_VAL}" ]] && MTU_VAL="1420"
+[[ -z "${PRIO_MODE}" ]] && PRIO_MODE="auto"
+[[ -z "${NEG_MODE}" ]] && NEG_MODE="${REQ_MODE}"
+
+PRIO_DESC="${PRIO_MODE}"
+if [[ "${PRIO_MODE}" == "auto" ]]; then
+  if [[ "${HAS_NATIVE_V6}" -eq 1 ]]; then
+    PRIO_DESC="auto (检测到原生 IPv6 → deprecated 只入/兜底出)"
+  else
+    PRIO_DESC="auto (无原生 IPv6 → preferred 正常双栈出入)"
+  fi
+fi
+
+write_wg_conf() {
+  local mode="$1"      # forward | reverse
+  local ep="$2"        # endpoint for forward mode
+  local pin_v6="$3"    # outer server ipv6 to pin (for forward_ipv6)
+  local pin_up="" pin_down=""
+  if [[ -n "${pin_v6}" ]]; then
+    pin_up="ORIG=\$(ip -6 route get ${pin_v6} 2>/dev/null | head -n1); DEV=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1);exit}}'); GW=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"via\"){print \$(i+1);exit}}'); [ -n \"\$DEV\" ] && [ \"\$DEV\" != \"%%i\" ] && { [ -n \"\$GW\" ] && ip -6 route replace ${pin_v6}/128 via \"\$GW\" dev \"\$DEV\" || ip -6 route replace ${pin_v6}/128 dev \"\$DEV\"; } || true; "
+    pin_down="ip -6 route del ${pin_v6}/128 2>/dev/null || true; "
+  fi
+
+  local post_up="" pre_down=""
+  if [[ "${PRIO_MODE}" == "auto" ]]; then
+    post_up="${pin_up}ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; if ip -6 route show default 2>/dev/null | grep -vq \"dev %%i\"; then ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i metric 2048; else ip -6 route replace default dev %%i metric 50; fi"
+    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 50 2>/dev/null || true; ip -6 route del default dev %%i metric 2048 2>/dev/null || true"
+  elif [[ "${PRIO_MODE}" == "preferred" ]]; then
+    post_up="${pin_up}ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; ip -6 route replace default dev %%i metric 50"
+    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 50 2>/dev/null || true"
+  elif [[ "${PRIO_MODE}" == "inbound_only" ]]; then
+    post_up="${pin_up}ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000"
+    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true"
+  else
+    post_up="${pin_up}ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; ip -6 route replace default dev %%i metric 2048"
+    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 2048 2>/dev/null || true"
+  fi
+
+  {
+    echo "# V6Forge IPv6 WireGuard Peer: ${REQ_NAME}"
+    echo "# Assigned IPv6: ${ASSIGNED_CIDR} | Priority: ${PRIO_MODE} | Mode: ${mode} | IPv6-Only"
+    echo "[Interface]"
+    echo "PrivateKey = ${PRIV_KEY}"
+    echo "Address = ${ADDR_WITH_MASK}"
+    if [[ "${mode}" == "reverse" ]]; then
+      echo "ListenPort = ${PEER_PORT}"
+    fi
+    echo "MTU = ${MTU_VAL}"
+    echo "Table = off"
+    echo "PostUp = ${post_up}"
+    echo "PreDown = ${pre_down}"
+    echo ""
+    echo "[Peer]"
+    echo "PublicKey = ${SERVER_PUBKEY}"
+    if [[ -n "${PSK}" ]]; then
+      echo "PresharedKey = ${PSK}"
+    fi
+    if [[ "${mode}" == "forward" ]]; then
+      echo "Endpoint = ${ep}"
+    fi
+    echo "AllowedIPs = ::/0"
+    if [[ "${mode}" == "forward" ]]; then
+      echo "PersistentKeepalive = 25"
+    fi
+  } >"${CONF_FILE}"
+  chmod 600 "${CONF_FILE}"
+}
+
+wait_for_handshake() {
+  local max_sec="$1"
+  local i hs
+  for ((i=1; i<=max_sec; i++)); do
+    sleep 1
+    hs="$(wg show "${WG_IFACE}" latest-handshakes 2>/dev/null | awk '{print $2; exit}' || echo 0)"
+    if [[ -n "${hs}" && "${hs}" =~ ^[0-9]+$ && "${hs}" -gt 0 ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+confirm_mode() {
+  local via="$1"
+  local body
+  body="$(printf '{"token":"%%s","public_key":"%%s","negotiated_via":"%%s"}' "${AUTH_TOKEN}" "${PUB_KEY}" "${via}")"
+  curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' -d "${body}" "${PANEL_URL}/api/wg/enroll/confirm" >/dev/null 2>&1 || true
+}
+
+echo "[4/4] 开始自动协商最佳 WireGuard 连接方式..."
+DIAG_LOG=()
+CONNECTED_VIA=""
+
+# Stage 1: Forward IPv4 (peer -> server public/NAT-mapped IPv4)
+if [[ "${NEG_MODE}" != "reverse" ]]; then
+  if [[ -n "${SERVER_V4_EP}" ]]; then
+    echo " -> [尝试 1/3] 正向 IPv4 直连 (${SERVER_V4_EP})..."
+    write_wg_conf "forward" "${SERVER_V4_EP}" ""
+    wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+    wg-quick up "${WG_IFACE}" >/dev/null 2>&1 || true
+    if wait_for_handshake 5; then
+      CONNECTED_VIA="forward_ipv4"
+      confirm_mode "${CONNECTED_VIA}"
+    else
+      DIAG_LOG+=("❌ [1/3 正向 IPv4] 连接 ${SERVER_V4_EP} 握手超时：请检查服务端防火墙是否放行对应 UDP 端口，或 NAT 端口映射是否配置正确")
+      wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+    fi
+  else
+    if [[ "${SERVER_IS_NAT_V4}" == "true" ]]; then
+      DIAG_LOG+=("⏭️ [1/3 正向 IPv4] 跳过：服务端为 NAT/内网 IPv4 且未配置外部 UDP 映射入口")
+    else
+      DIAG_LOG+=("⏭️ [1/3 正向 IPv4] 跳过：服务端未配置 IPv4 入口")
+    fi
+  fi
+fi
+
+# Stage 2: Forward IPv6 (peer -> server [primary IPv6]:port)
+if [[ -z "${CONNECTED_VIA}" && "${NEG_MODE}" != "reverse" ]]; then
+  if [[ -z "${SERVER_V6_EP}" ]]; then
+    DIAG_LOG+=("⏭️ [2/3 正向 IPv6] 跳过：服务端未探测到可用主 IPv6 入口")
+  elif [[ "${HAS_NATIVE_V6}" -ne 1 ]]; then
+    DIAG_LOG+=("⏭️ [2/3 正向 IPv6] 跳过：本机没有原生 IPv6 连通性，无法通过 IPv6 直连服务端")
+  else
+    echo " -> [尝试 2/3] 正向 IPv6 直连 (${SERVER_V6_EP})..."
+    write_wg_conf "forward" "${SERVER_V6_EP}" "${SERVER_V6_HOST}"
+    wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+    wg-quick up "${WG_IFACE}" >/dev/null 2>&1 || true
+    if wait_for_handshake 5; then
+      CONNECTED_VIA="forward_ipv6"
+      confirm_mode "${CONNECTED_VIA}"
+    else
+      DIAG_LOG+=("❌ [2/3 正向 IPv6] 连接 ${SERVER_V6_EP} 握手超时：请检查服务端 IPv6 防火墙是否放行 UDP 监听端口")
+      wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+# Stage 3: Reverse IPv4 (server outbound NAT IPv4 -> peer public IPv4:PEER_PORT)
+if [[ -z "${CONNECTED_VIA}" && "${NEG_MODE}" != "forward" ]]; then
+  if [[ "${SERVER_HAS_OUT_V4}" != "true" ]]; then
+    DIAG_LOG+=("❌ [3/3 反向 IPv4] 无法启用：服务端无 IPv4 出站路由（纯 IPv6 机器），无法主动回连本机 IPv4")
+  elif [[ -z "${MY_PUB_V4}" ]]; then
+    DIAG_LOG+=("❌ [3/3 反向 IPv4] 无法启用：本机未探测到公网 IPv4（本机可能也是无公网入口的 NAT IPv4）")
+  else
+    echo " -> [尝试 3/3] 反向连接：本机监听 UDP ${PEER_PORT} (${MY_PUB_V4}:${PEER_PORT})，请求服务端主动连入..."
+    write_wg_conf "reverse" "" ""
+    wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+    wg-quick up "${WG_IFACE}" >/dev/null 2>&1 || true
+    REV_BODY="$(printf '{"token":"%%s","public_key":"%%s","peer_endpoint":"%%s:%%d","peer_port":%%d}' \
+      "${AUTH_TOKEN}" "${PUB_KEY}" "${MY_PUB_V4}" "${PEER_PORT}" "${PEER_PORT}")"
+    REV_ERR="$(mktemp)"
+    REV_CODE="$(curl -sS -o "${REV_ERR}" -w '%%{http_code}' -X POST -H 'Content-Type: application/json' -d "${REV_BODY}" "${PANEL_URL}/api/wg/enroll/reverse" || echo 000)"
+    if [[ "${REV_CODE}" != "200" ]]; then
+      DIAG_LOG+=("❌ [3/3 反向 IPv4] 面板启用反向连接失败 (HTTP ${REV_CODE}): $(cat "${REV_ERR}")")
+      rm -f "${REV_ERR}"
+      wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+    else
+      rm -f "${REV_ERR}"
+      if wait_for_handshake 7; then
+        CONNECTED_VIA="reverse_ipv4"
+      else
+        DIAG_LOG+=("❌ [3/3 反向 IPv4] 服务端已向 ${MY_PUB_V4}:${PEER_PORT} 发起连接但握手超时：请检查本机防火墙/云厂商安全组是否放行 UDP ${PEER_PORT}，或本机是否处于无法入站的 NAT IPv4 后")
+        wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+fi
+
+if [[ -z "${CONNECTED_VIA}" ]]; then
+  echo "=================================================="
+  echo " ❌ WireGuard 自动协商失败，未能建立有效握手！"
+  echo "--------------------------------------------------"
+  for line in "${DIAG_LOG[@]}"; do
+    echo " ${line}"
+  done
+  echo "--------------------------------------------------"
+  echo " 排查建议："
+  echo " 1. 若服务端有公网 IPv4 / NAT 映射：确保服务端已放行对应 UDP 端口并在面板正确填写「公网IPv4:外部映射端口」；"
+  echo " 2. 若本机有公网 IPv4（服务端为只出不进 NAT IPv4）：请在本机云厂商安全组 / ufw 放行 UDP ${PEER_PORT} 后重试；"
+  echo " 3. 若需卸载清理本机残留配置，运行：sudo wg-v6-uninstall"
+  echo "=================================================="
+  exit 1
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable "wg-quick@${WG_IFACE}" >/dev/null 2>&1 || true
+fi
+
+echo "=================================================="
+echo " ✅ IPv6 WireGuard 协商并接入成功！"
+echo " 节点名称: ${REQ_NAME}"
+echo " 连接方式: ${CONNECTED_VIA}"
+echo " 分配地址: ${ASSIGNED_CIDR}"
+echo " 优先模式: ${PRIO_DESC}"
+echo " 查看状态: wg show ${WG_IFACE}"
+echo " 一键卸载: sudo wg-v6-uninstall"
+echo "=================================================="
+`, base, authToken, peerName, string(priority), prefixLen, string(connectMode), peerPort, fixedPrivKey, localUninstall)
+}
+
+func parseWGDump(dump string, now time.Time) map[string]PeerLiveStats {
+	out := make(map[string]PeerLiveStats)
+	lines := strings.Split(strings.TrimSpace(dump), "\n")
+	// First line is interface; subsequent lines are peers:
+	// pubkey \t psk \t endpoint \t allowed_ips \t latest_handshake \t rx \t tx \t keepalive
+	for i := 1; i < len(lines); i++ {
+		cols := strings.Split(lines[i], "\t")
+		if len(cols) < 7 {
+			continue
+		}
+		pub := strings.TrimSpace(cols[0])
+		ep := strings.TrimSpace(cols[2])
+		if ep == "(none)" {
+			ep = ""
+		}
+		hs, _ := strconv.ParseInt(strings.TrimSpace(cols[4]), 10, 64)
+		rx, _ := strconv.ParseInt(strings.TrimSpace(cols[5]), 10, 64)
+		tx, _ := strconv.ParseInt(strings.TrimSpace(cols[6]), 10, 64)
+		online := hs > 0 && now.Sub(time.Unix(hs, 0)) <= 3*time.Minute
+		out[pub] = PeerLiveStats{
+			Endpoint:        ep,
+			LatestHandshake: hs,
+			RxBytes:         rx,
+			TxBytes:         tx,
+			Online:          online,
+		}
+	}
+	return out
+}
+
+func ipv6ToBigInt(addr netip.Addr) *big.Int {
+	b := addr.As16()
+	return new(big.Int).SetBytes(b[:])
+}
+
+func bigIntToIPv6(n *big.Int) netip.Addr {
+	raw := n.Bytes()
+	var buf [16]byte
+	if len(raw) >= 16 {
+		copy(buf[:], raw[len(raw)-16:])
+	} else {
+		copy(buf[16-len(raw):], raw)
+	}
+	return netip.AddrFrom16(buf)
+}
+
+func runCmd(timeout time.Duration, name string, args ...string) (string, error) {
+	return runCmdEnv(timeout, nil, name, args...)
+}
+
+func runCmdEnv(timeout time.Duration, extraEnv []string, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%s %s failed: %v (%s)", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}

@@ -1,0 +1,712 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>V6Forge — IPv6 /64 分发 &amp; 双引擎转发面板</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <!-- Login View -->
+  <div id="login-view" class="login-wrap hidden">
+    <div class="login-card">
+      <h1>V6Forge</h1>
+      <p class="muted">IPv6 /64 WireGuard 分发 · Realm + nftables 双引擎</p>
+      <form id="login-form">
+        <label>用户名</label>
+        <input id="login-user" type="text" placeholder="请输入管理员用户名" required autocomplete="username" />
+        <label>密码</label>
+        <input id="login-pass" type="password" placeholder="请输入管理员密码" required autocomplete="current-password" />
+        <div id="login-captcha-wrap" class="hidden">
+          <label>验证码</label>
+          <div class="captcha-row">
+            <input id="login-captcha-code" type="text" maxlength="4" placeholder="输入 4 位验证码" autocomplete="off" spellcheck="false" />
+            <img id="login-captcha-img" class="captcha-img" alt="验证码" title="点击刷新验证码" />
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary full">登录面板</button>
+      </form>
+      <div id="login-error" class="alert-err hidden"></div>
+    </div>
+  </div>
+
+  <!-- Main App View -->
+  <div id="app-view" class="layout hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">V6Forge</div>
+        <div class="brand-sub" id="sidebar-version">IPv6 /64 · 双引擎</div>
+      </div>
+      <nav class="nav">
+        <button class="nav-btn active" data-tab="dashboard">概览与引擎</button>
+        <button class="nav-btn" data-tab="rules">转发规则与 IP 池</button>
+        <button class="nav-btn" data-tab="wg">IPv6 WireGuard 分发</button>
+        <button class="nav-btn" data-tab="configs">配置与日志</button>
+        <button class="nav-btn" data-tab="settings">系统设置</button>
+      </nav>
+      <div class="sidebar-footer">
+        <button id="btn-apply-global" class="btn btn-primary full">立即应用双引擎</button>
+        <button id="btn-logout" class="btn btn-ghost full">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="toast" class="toast hidden"></div>
+
+      <!-- Tab: Dashboard -->
+      <section id="tab-dashboard" class="tab active">
+        <div class="page-head">
+          <h2>概览与双引擎状态</h2>
+          <div class="actions">
+            <button id="btn-refresh-status" class="btn btn-ghost">刷新状态</button>
+          </div>
+        </div>
+        <div class="grid-4" id="stat-cards"></div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Realm 引擎</h3>
+            <div id="realm-status-box" class="kv-list"></div>
+          </div>
+          <div class="card">
+            <h3>nftables 引擎</h3>
+            <div id="nft-status-box" class="kv-list"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>本机网卡与探测到的 IP / 路由前缀</h3>
+          <div id="iface-summary" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Forwarding Rules & Local IP Pool (Combined) -->
+      <section id="tab-rules" class="tab">
+        <div class="page-head">
+          <h2>转发规则与本机 IP 池</h2>
+          <div class="actions">
+            <button id="btn-new-rule" class="btn btn-primary">+ 新增转发规则</button>
+            <button id="btn-import-sys-ips" class="btn btn-secondary">一键导入本机已有 IP</button>
+            <button id="btn-refresh-ips" class="btn btn-ghost">刷新</button>
+          </div>
+        </div>
+
+        <!-- Rule Editor Card -->
+        <div id="rule-editor" class="card hidden">
+          <h3 id="rule-editor-title">新增转发规则</h3>
+          <form id="rule-form" class="form-grid" autocomplete="off">
+            <input type="hidden" id="rule-id" />
+            <div class="field">
+              <label>规则名称</label>
+              <input id="rule-name" type="text" placeholder="例如 HK-节点全端口" required />
+            </div>
+            <div class="field">
+              <label>转发引擎</label>
+              <select id="rule-engine">
+                <option value="auto">自动</option>
+                <option value="realm">Realm · 指定端口/跨协议</option>
+                <option value="nftables">nftables · 全端口内核NAT</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>协议</label>
+              <select id="rule-proto">
+                <option value="tcp+udp">TCP + UDP</option>
+                <option value="tcp">仅 TCP</option>
+                <option value="udp">仅 UDP</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>端口模式</label>
+              <select id="rule-port-mode">
+                <option value="single">单端口</option>
+                <option value="list">多端口</option>
+                <option value="range">端口段</option>
+                <option value="all">全部端口</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label>监听 IP</label>
+              <div class="combo-wrap">
+                <input id="rule-listen-ip" type="text" autocomplete="off" spellcheck="false" placeholder="选择主 IP / IP 池或手填" />
+                <div id="rule-listen-ip-menu" class="combo-menu hidden"></div>
+              </div>
+            </div>
+            <div class="field" id="rule-listen-port-wrap">
+              <label id="rule-listen-port-label">监听端口</label>
+              <input id="rule-listen-port" type="text" placeholder="8080" />
+            </div>
+
+            <div class="field">
+              <label>转发目标</label>
+              <input id="rule-remote-host" type="text" placeholder="域名、IPv4 或 IPv6" required />
+            </div>
+            <div class="field" id="rule-remote-port-wrap">
+              <label>目标端口</label>
+              <input id="rule-remote-port" type="text" placeholder="留空同监听端口" />
+            </div>
+
+            <div class="field">
+              <label>出口 IP</label>
+              <div class="combo-wrap">
+                <input id="rule-through-ip" type="text" autocomplete="off" spellcheck="false" placeholder="留空走默认出口" />
+                <div id="rule-through-ip-menu" class="combo-menu hidden"></div>
+              </div>
+            </div>
+            <div class="field">
+              <label>排除端口</label>
+              <input id="rule-exclude-ports" type="text" placeholder="全端口模式有效，如 80,443" />
+            </div>
+
+            <div id="rule-primary-all-warn" class="field full alert-warn hidden"></div>
+
+            <div class="field checkbox-field">
+              <label><input id="rule-enabled" type="checkbox" checked /> 启用该规则</label>
+            </div>
+            <div class="field full actions">
+              <button type="submit" class="btn btn-primary">保存并立即生效</button>
+              <button type="button" id="btn-cancel-rule" class="btn btn-ghost">取消</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Forwarding Rules Table -->
+        <div class="card">
+          <h3>转发规则管理</h3>
+          <div id="rules-table" class="table-wrap"></div>
+        </div>
+
+        <!-- Local IP Pool Management (bound with Forwarding Rules) -->
+        <div class="card">
+          <h3>本机 IP 池</h3>
+          <div class="sub-tabs" data-group="ip-pool">
+            <button type="button" class="sub-tab-btn active" data-subtab="ip-sub-list">已管理 IP 池</button>
+            <button type="button" class="sub-tab-btn" data-subtab="ip-sub-gen">抽取新 IP</button>
+          </div>
+
+          <div id="ip-sub-list" data-group-panel="ip-pool">
+            <div id="ip-table" class="table-wrap"></div>
+          </div>
+
+          <div id="ip-sub-gen" class="hidden" data-group-panel="ip-pool">
+            <form id="gen-ip-form" class="form-grid">
+              <div class="field full">
+                <label>源网段 CIDR</label>
+                <input id="gen-cidr" type="text" placeholder="例如 2404:3881:108:202e::/64" required />
+                <div id="detected-prefixes" class="chip-row"></div>
+              </div>
+              <div class="field">
+                <label>抽取方式</label>
+                <select id="gen-mode">
+                  <option value="sequential">顺序递增</option>
+                  <option value="random">随机抽取</option>
+                  <option value="custom">自定义后缀 / IP</option>
+                </select>
+              </div>
+              <div class="field" id="gen-count-wrap">
+                <label>抽取数量</label>
+                <input id="gen-count" type="number" min="1" max="500" value="5" />
+              </div>
+              <div class="field" id="gen-start-wrap">
+                <label>起始偏移</label>
+                <input id="gen-start" type="text" placeholder="留空自动跳过已占用地址" />
+              </div>
+              <div class="field full hidden" id="gen-custom-wrap">
+                <label>自定义后缀 / IP</label>
+                <textarea id="gen-custom" rows="3" placeholder="每行一个，如 ::10、cafe:1 或完整 IPv6"></textarea>
+              </div>
+              <div class="field">
+                <label>绑定网卡</label>
+                <select id="gen-iface"></select>
+              </div>
+              <div class="field">
+                <label>备注</label>
+                <input id="gen-remark" type="text" placeholder="例如 转发出口组" />
+              </div>
+              <div class="field full">
+                <button type="submit" class="btn btn-primary">抽取并绑定到 IP 池</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Dedicated WireGuard IPv6 Distribution (Komari-style Server List) -->
+      <section id="tab-wg" class="tab">
+        <div class="page-head">
+          <h2>IPv6 WireGuard 分发</h2>
+          <div class="actions">
+            <input id="wg-search" class="km-search" type="search" placeholder="搜索名称 / IPv6 / 备注..." autocomplete="off" />
+            <button type="button" id="btn-wg-open-add" class="btn btn-primary">+ 添加节点</button>
+            <button type="button" id="btn-wg-open-settings" class="btn btn-secondary">⚙ 服务端设置</button>
+            <button type="button" id="btn-wg-refresh" class="btn btn-ghost">刷新</button>
+          </div>
+        </div>
+
+        <!-- Compact Status Strip + Quick Host Actions -->
+        <div id="wg-gate-box" class="wg-status-strip">
+          <div id="wg-status-badges" class="wg-status-left"></div>
+          <div class="actions">
+            <button type="button" id="btn-wg-probe" class="btn btn-primary btn-sm">检测 /64 权限</button>
+            <button type="button" id="btn-wg-prune" class="btn btn-ghost btn-sm">清理已废弃</button>
+          </div>
+        </div>
+
+        <div id="wg-locked-notice" class="alert-warn hidden" style="margin-bottom:14px"></div>
+
+        <!-- Batch Action Bar -->
+        <div id="wg-batch-bar" class="km-batch-bar hidden">
+          <div class="km-batch-left">
+            <span id="wg-batch-count" class="badge badge-blue">0</span>
+            <span style="font-size:13px;font-weight:500">个节点已选中</span>
+            <span class="km-sep"></span>
+            <button type="button" id="btn-wg-batch-clear" class="btn btn-ghost btn-sm">取消选择</button>
+          </div>
+          <div class="km-batch-right">
+            <button type="button" id="btn-wg-batch-copy-v6" class="btn btn-secondary btn-sm">复制 IPv6</button>
+            <button type="button" id="btn-wg-batch-enable" class="btn btn-ghost btn-sm">批量启用</button>
+            <button type="button" id="btn-wg-batch-disable" class="btn btn-ghost btn-sm">批量停用</button>
+            <span class="km-sep"></span>
+            <button type="button" id="btn-wg-batch-delete" class="btn btn-danger btn-sm">批量删除</button>
+          </div>
+        </div>
+
+        <!-- Main Peers Table Card -->
+        <div id="wg-peers-card" class="card" style="padding:0;overflow:hidden">
+          <div id="wg-peers-table" class="table-wrap"></div>
+        </div>
+      </section>
+
+      <!-- Tab: Configs & Logs -->
+      <section id="tab-configs" class="tab">
+        <div class="page-head">
+          <h2>生成的配置与运行日志</h2>
+          <button id="btn-refresh-configs" class="btn btn-ghost">刷新</button>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <h3>realm.toml</h3>
+            <pre id="preview-realm" class="code-box"></pre>
+          </div>
+          <div class="card">
+            <h3>nftables.nft</h3>
+            <pre id="preview-nft" class="code-box"></pre>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Realm 最近日志</h3>
+          <pre id="preview-logs" class="code-box"></pre>
+        </div>
+      </section>
+
+      <!-- Tab: Settings -->
+      <section id="tab-settings" class="tab">
+        <div class="page-head">
+          <h2>系统设置与软件管理</h2>
+          <div class="actions">
+            <span class="badge badge-blue" id="set-panel-version">版本: -</span>
+            <span class="muted" style="font-size:12px" id="set-panel-runtime"></span>
+          </div>
+        </div>
+
+        <!-- Unified Software Management Card -->
+        <div class="card">
+          <div class="page-head" style="margin-bottom:12px">
+            <div>
+              <h3 style="margin:0">软件管理</h3>
+              <div class="muted" style="font-size:12px;margin-top:2px">集中管理面板所需软件，支持一键安装、更新与卸载</div>
+            </div>
+            <div class="actions">
+              <button type="button" id="btn-refresh-software" class="btn btn-ghost btn-sm">刷新状态</button>
+            </div>
+          </div>
+          <div id="software-table" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <h3>系统与安全参数</h3>
+          <form id="settings-form" class="form-grid">
+            <div class="field">
+              <label>全端口转发保护端口</label>
+              <input id="set-protected-ports" type="text" placeholder="防失联排除端口，如 22,8090" />
+            </div>
+            <div class="field">
+              <label>Realm 二进制路径</label>
+              <input id="set-realm-path" type="text" />
+            </div>
+            <div class="field">
+              <label>Realm DNS 解析模式</label>
+              <select id="set-dns-mode">
+                <option value="ipv4_and_ipv6">双栈并发</option>
+                <option value="ipv4_then_ipv6">IPv4 优先</option>
+                <option value="ipv6_then_ipv4">IPv6 优先</option>
+                <option value="ipv4_only">仅 IPv4</option>
+                <option value="ipv6_only">仅 IPv6</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Realm 日志级别</label>
+              <select id="set-log-level">
+                <option value="warn">警告</option>
+                <option value="info">信息</option>
+                <option value="error">仅错误</option>
+                <option value="debug">调试</option>
+                <option value="off">关闭</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>DDNS 检测间隔</label>
+              <input id="set-ddns-sec" type="number" min="10" max="3600" placeholder="秒" />
+            </div>
+            <div class="field">
+              <label>当前密码</label>
+              <input id="set-cur-pass" type="password" autocomplete="current-password" placeholder="修改账号或密码时必填" />
+            </div>
+            <div class="field">
+              <label>新管理员用户名</label>
+              <input id="set-new-user" type="text" autocomplete="username" placeholder="留空不改" />
+            </div>
+            <div class="field">
+              <label>新管理员密码</label>
+              <input id="set-new-pass" type="password" autocomplete="new-password" minlength="8" placeholder="留空不改，至少 8 位，修改后需重新登录" />
+            </div>
+            <div class="field checkbox-field full">
+              <label><input id="set-auto-boot" type="checkbox" /> 开机自动恢复 IP 绑定与转发规则</label>
+            </div>
+            <div class="field full">
+              <button type="submit" class="btn btn-primary">保存设置</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Risk Confirmation Modal -->
+  <div id="risk-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>⚠️ 主 IP 全端口转发风险提示</h3>
+      <div id="risk-modal-body" class="modal-body"></div>
+      <div class="modal-actions">
+        <button type="button" id="btn-risk-cancel" class="btn btn-ghost">取消</button>
+        <button type="button" id="btn-risk-confirm" class="btn btn-danger">我已知晓风险，确认保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- WireGuard Add Node + Auto-Discovery Modal -->
+  <div id="wg-add-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-primary" style="max-width:600px">
+      <h3>添加分发节点</h3>
+      <form id="wg-peer-form" class="form-grid" autocomplete="off">
+        <div class="field">
+          <label>节点名称</label>
+          <input id="wg-peer-name" type="text" placeholder="例如 hk-server-1" required />
+        </div>
+        <div class="field">
+          <label>分发规模</label>
+          <select id="wg-peer-prefix">
+            <option value="128">/128</option>
+            <option value="120">/120</option>
+            <option value="112">/112</option>
+            <option value="96">/96</option>
+            <option value="80">/80</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>连接方向</label>
+          <select id="wg-peer-connect-mode">
+            <option value="auto">自动</option>
+            <option value="forward">正向</option>
+            <option value="reverse">反向</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>IPv6 优先度</label>
+          <select id="wg-peer-priority">
+            <option value="auto">自动</option>
+            <option value="deprecated">兜底出站</option>
+            <option value="preferred">优先出入站</option>
+            <option value="inbound_only">严格仅入站</option>
+          </select>
+        </div>
+        <div class="field hidden" id="wg-peer-reverse-ep-wrap">
+          <label>对端公网 IPv4:端口</label>
+          <input id="wg-peer-endpoint" type="text" placeholder="例如 1.2.3.4:51820" />
+        </div>
+        <div class="field hidden" id="wg-peer-reverse-port-wrap">
+          <label>对端监听 UDP 端口</label>
+          <input id="wg-peer-port" type="number" min="1" max="65535" value="51820" />
+        </div>
+        <div class="field full">
+          <label>备注</label>
+          <input id="wg-peer-remark" type="text" placeholder="例如 东京 IPv4 机器" />
+        </div>
+        <div class="field full modal-actions" style="margin-top:2px">
+          <button type="button" id="btn-wg-add-cancel" class="btn btn-ghost">取消</button>
+          <button type="submit" class="btn btn-primary">添加节点并弹出部署命令</button>
+        </div>
+      </form>
+
+      <hr class="divider" />
+
+      <!-- Auto-Discovery Section inside Add Modal -->
+      <div id="wg-ad-disabled-box" class="km-callout hidden">
+        <div class="km-callout-title">📡 自动发现</div>
+        <p style="margin:0 0 10px;font-size:12.5px;color:var(--muted)">
+          开启自动发现密钥后，在目标服务器运行一条命令即可自动注册、领 IPv6 并协商上线，适合批量部署。
+        </p>
+        <button type="button" id="btn-wg-goto-ad-settings" class="btn btn-secondary btn-sm">⚙ 前往「服务端设置」开启自动发现</button>
+      </div>
+
+      <div id="wg-ad-enabled-box" class="hidden">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <strong style="font-size:14px;color:#fff">📡 自动发现</strong>
+          <button type="button" id="btn-wg-ad-manage" class="btn btn-ghost btn-sm">管理密钥</button>
+        </div>
+        <p class="muted" style="margin:0 0 10px;font-size:12.5px">
+          在目标服务器以 root 运行下方命令，自动注册并按 正向v4 → 正向v6 → 反向v4 协商连接。
+        </p>
+
+        <div class="checkbox-field" style="margin-bottom:6px">
+          <label><input id="wg-ad-show-opts" type="checkbox" /> 高级安装选项</label>
+        </div>
+
+        <div id="wg-ad-opts-panel" class="km-opt-panel form-grid hidden">
+          <div class="field">
+            <label>节点名称</label>
+            <input id="wg-ad-opt-name" type="text" placeholder="留空取主机名" />
+          </div>
+          <div class="field">
+            <label>分配规模</label>
+            <select id="wg-ad-opt-prefix">
+              <option value="">默认</option>
+              <option value="128">/128</option>
+              <option value="120">/120</option>
+              <option value="112">/112</option>
+              <option value="96">/96</option>
+              <option value="80">/80</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>IPv6 优先度</label>
+            <select id="wg-ad-opt-priority">
+              <option value="">默认</option>
+              <option value="auto">自动</option>
+              <option value="deprecated">兜底出站</option>
+              <option value="preferred">优先出入站</option>
+              <option value="inbound_only">严格仅入站</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>连接方向</label>
+            <select id="wg-ad-opt-mode">
+              <option value="">自动</option>
+              <option value="forward">正向</option>
+              <option value="reverse">反向</option>
+            </select>
+          </div>
+          <div class="field full">
+            <label>对端 UDP 端口</label>
+            <input id="wg-ad-opt-port" type="number" min="1" max="65535" placeholder="51820" />
+          </div>
+        </div>
+
+        <div style="margin-top:10px">
+          <label style="display:block;font-size:12px;color:var(--muted);margin-bottom:4px">自动发现一键指令</label>
+          <textarea id="wg-ad-cmd" rows="2" readonly style="width:100%;font-family:monospace;font-size:12px;resize:vertical"></textarea>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button type="button" id="btn-copy-ad-cmd" class="btn btn-primary" style="flex:1">复制接入指令</button>
+          <button type="button" id="btn-copy-ad-uninstall" class="btn btn-danger">复制一键卸载</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- WireGuard Server Settings & Auto-Discovery Key Modal -->
+  <div id="wg-settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-primary" style="max-width:620px">
+      <h3>⚙ WireGuard 服务端设置</h3>
+      <form id="wg-settings-form" class="form-grid" autocomplete="off">
+        <div class="field checkbox-field full">
+          <label><input id="wg-enabled" type="checkbox" /> 启用本机 WireGuard IPv6 分发</label>
+        </div>
+        <div class="field">
+          <label>WireGuard 网卡名</label>
+          <input id="wg-iface" type="text" value="wg-v6" />
+        </div>
+        <div class="field">
+          <label>UDP 监听端口</label>
+          <input id="wg-port" type="number" min="1" max="65535" value="51820" />
+        </div>
+        <div class="field">
+          <label>公网连接入口</label>
+          <input id="wg-endpoint" type="text" placeholder="IPv4、NAT IP:端口、[IPv6] 或留空" />
+        </div>
+        <div class="field">
+          <label>无连接废弃天数</label>
+          <input id="wg-stale-days" type="number" min="0" max="365" value="3" placeholder="默认 3 天，0 不废弃" />
+        </div>
+        <div class="field">
+          <label>父 IPv6 网段</label>
+          <input id="wg-parent-cidr" type="text" placeholder="2401:b60:e0da:3e::/64" />
+        </div>
+        <div class="field">
+          <label>物理出口网卡</label>
+          <select id="wg-parent-iface"></select>
+        </div>
+        <div class="field full">
+          <label>控制面访问地址</label>
+          <input id="wg-panel-url" type="text" placeholder="留空自动识别当前网址，或填 https://xxx.xx" />
+        </div>
+
+        <div class="field full"><hr class="divider" style="margin:6px 0" /></div>
+
+        <div class="field checkbox-field full">
+          <label><input id="wg-enroll-enabled" type="checkbox" /> 启用自动发现密钥</label>
+        </div>
+        <div id="wg-enroll-opts" class="field full hidden">
+          <div class="form-grid">
+            <div class="field full">
+              <label>自动发现密钥</label>
+              <div style="display:flex;gap:6px;align-items:center">
+                <input id="wg-enroll-secret" type="password" style="flex:1;font-family:monospace;font-size:12px" placeholder="至少 12 位，留空保存时自动生成" autocomplete="off" />
+                <button type="button" id="btn-wg-toggle-secret" class="btn btn-ghost btn-sm" title="显示/隐藏密钥">显示</button>
+                <button type="button" id="btn-wg-copy-secret" class="btn btn-secondary btn-sm">复制</button>
+                <button type="button" id="btn-rotate-enroll" class="btn btn-ghost btn-sm">随机重置</button>
+              </div>
+            </div>
+            <div class="field">
+              <label>默认分配规模</label>
+              <select id="wg-enroll-prefix">
+                <option value="128">/128</option>
+                <option value="120">/120</option>
+                <option value="112">/112</option>
+                <option value="96">/96</option>
+                <option value="80">/80</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>默认 IPv6 优先度</label>
+              <select id="wg-enroll-priority">
+                <option value="auto">自动</option>
+                <option value="deprecated">兜底出站</option>
+                <option value="preferred">优先出入站</option>
+                <option value="inbound_only">严格仅入站</option>
+              </select>
+            </div>
+            <div class="field full">
+              <label>最大节点上限</label>
+              <input id="wg-enroll-max" type="number" min="1" max="1000" value="50" />
+            </div>
+          </div>
+        </div>
+
+        <div class="field full modal-actions" style="margin-top:6px">
+          <button type="button" id="btn-wg-settings-cancel" class="btn btn-ghost">取消</button>
+          <button type="submit" class="btn btn-primary">保存并应用配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- WireGuard Edit Peer Modal -->
+  <div id="wg-edit-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-primary" style="max-width:520px">
+      <h3>编辑分发节点</h3>
+      <form id="wg-edit-form" class="form-grid" autocomplete="off">
+        <input type="hidden" id="wg-edit-id" />
+        <div class="field">
+          <label>节点名称</label>
+          <input id="wg-edit-name" type="text" required />
+        </div>
+        <div class="field">
+          <label>IPv6 优先度</label>
+          <select id="wg-edit-priority">
+            <option value="auto">自动</option>
+            <option value="deprecated">兜底出站</option>
+            <option value="preferred">优先出入站</option>
+            <option value="inbound_only">严格仅入站</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>连接方向</label>
+          <select id="wg-edit-connect-mode">
+            <option value="auto">自动</option>
+            <option value="forward">正向</option>
+            <option value="reverse">反向</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>对端 UDP 端口</label>
+          <input id="wg-edit-port" type="number" min="1" max="65535" value="51820" />
+        </div>
+        <div class="field full">
+          <label>对端公网入口</label>
+          <input id="wg-edit-endpoint" type="text" placeholder="反向模式填 IPv4:端口，正向或自动留空" />
+        </div>
+        <div class="field full">
+          <label>备注</label>
+          <input id="wg-edit-remark" type="text" placeholder="可选" />
+        </div>
+        <div class="field checkbox-field full">
+          <label><input id="wg-edit-enabled" type="checkbox" checked /> 启用该节点</label>
+        </div>
+        <div class="field full modal-actions">
+          <button type="button" id="btn-wg-edit-cancel" class="btn btn-ghost">取消</button>
+          <button type="submit" class="btn btn-primary">保存修改</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- WireGuard Peer Config & Install Command Modal -->
+  <div id="wg-config-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-primary" style="max-width:660px">
+      <h3 id="wg-modal-title">WireGuard IPv6 客户端接入配置</h3>
+      <div id="wg-modal-meta" class="muted" style="font-size:12px;margin-bottom:12px"></div>
+
+      <div id="wg-modal-online-wrap" style="margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <label style="font-size:12px;color:var(--muted)">方式一：在线一键安装命令</label>
+          <button type="button" id="btn-wg-copy-online" class="btn btn-secondary btn-sm">复制命令</button>
+        </div>
+        <pre id="wg-modal-online" class="code-box" style="max-height:80px"></pre>
+      </div>
+
+      <div style="margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <label style="font-size:12px;color:var(--muted)">方式二：wg-v6.conf 配置文件</label>
+          <button type="button" id="btn-wg-copy-conf" class="btn btn-secondary btn-sm">复制配置</button>
+        </div>
+        <pre id="wg-modal-conf" class="code-box" style="max-height:210px"></pre>
+      </div>
+
+      <div style="margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <label style="font-size:12px;color:var(--muted)">方式三：离线完整安装脚本</label>
+          <button type="button" id="btn-wg-copy-script" class="btn btn-secondary btn-sm">复制脚本</button>
+        </div>
+        <pre id="wg-modal-script" class="code-box" style="max-height:130px"></pre>
+      </div>
+
+      <div style="margin-bottom:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
+          <label style="font-size:12px;color:#fca5a5">对端一键卸载 · 已装节点直接运行 <code>sudo wg-v6-uninstall</code></label>
+          <div style="display:flex;gap:6px">
+            <button type="button" id="btn-wg-copy-uninstall" class="btn btn-danger btn-sm">复制在线卸载</button>
+            <button type="button" id="btn-wg-copy-offline-uninstall" class="btn btn-ghost btn-sm">复制离线卸载</button>
+          </div>
+        </div>
+        <pre id="wg-modal-uninstall" class="code-box" style="max-height:80px"></pre>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" id="btn-wg-modal-close" class="btn btn-primary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
