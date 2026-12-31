@@ -151,48 +151,54 @@ const (
 
 // WGPeer represents a remote server receiving a distributed public IPv6 (/128 or subnet) via WireGuard.
 type WGPeer struct {
-	ID              string         `json:"id"`
-	Name            string         `json:"name"`
-	Enabled         bool           `json:"enabled"`
-	Status          string         `json:"status"` // "active", "disabled", "expired"
-	AssignedCIDR    string         `json:"assigned_cidr"`    // e.g. "2401:b60:e0da:3e::1001/128" or "2401:b60:e0da:3e:0:1::/96"
-	ClientIP        string         `json:"client_ip"`        // IP assigned on client wg interface (same as host for /128, or ::1 for subnet)
-	Priority        WGPriorityMode `json:"priority"`         // deprecated (default), preferred, inbound_only
-	ConnectMode     WGConnectMode  `json:"connect_mode,omitempty"`   // auto, forward, reverse
-	NegotiatedVia   string         `json:"negotiated_via,omitempty"` // forward_ipv4, forward_ipv6, reverse_ipv4
-	PeerEndpoint    string         `json:"peer_endpoint,omitempty"`  // Remote peer's public IPv4:port for reverse mode
-	PeerPort        int            `json:"peer_port,omitempty"`      // Remote peer's UDP listen port for reverse mode
-	PublicKey       string         `json:"public_key"`
-	PrivateKey      string         `json:"private_key,omitempty"` // Empty if client generated key locally during enroll
-	PresharedKey    string         `json:"preshared_key,omitempty"`
-	DownloadToken   string         `json:"download_token,omitempty"` // Secret token for one-line script fetch
-	AutoEnrolled    bool           `json:"auto_enrolled,omitempty"`
-	CreatedAt       time.Time      `json:"created_at"`
-	LastHandshakeAt time.Time      `json:"last_handshake_at,omitempty"`
-	ExpiredAt       time.Time      `json:"expired_at,omitempty"`
-	Remark          string         `json:"remark,omitempty"`
+	ID                string         `json:"id"`
+	Name              string         `json:"name"`
+	Enabled           bool           `json:"enabled"`
+	Status            string         `json:"status"` // "active", "disabled", "expired", "quota_exceeded"
+	AssignedCIDR      string         `json:"assigned_cidr"`    // e.g. "2401:b60:e0da:3e::1001/128" or "2401:b60:e0da:3e:0:1::/96"
+	ClientIP          string         `json:"client_ip"`        // IP assigned on client wg interface (same as host for /128, or ::1 for subnet)
+	Priority          WGPriorityMode `json:"priority"`         // deprecated (default), preferred, inbound_only
+	ConnectMode       WGConnectMode  `json:"connect_mode,omitempty"`   // auto, forward, reverse
+	NegotiatedVia     string         `json:"negotiated_via,omitempty"` // forward_ipv4, forward_ipv6, reverse_ipv4
+	PeerEndpoint      string         `json:"peer_endpoint,omitempty"`  // Remote peer's public IPv4:port for reverse mode
+	PeerPort          int            `json:"peer_port,omitempty"`      // Remote peer's UDP listen port for reverse mode
+	PublicKey         string         `json:"public_key"`
+	PrivateKey        string         `json:"private_key,omitempty"` // Empty if client generated key locally during enroll
+	PresharedKey      string         `json:"preshared_key,omitempty"`
+	DownloadToken     string         `json:"download_token,omitempty"` // Secret token for one-line script fetch
+	AutoEnrolled      bool           `json:"auto_enrolled,omitempty"`
+	TrafficLimitBytes int64          `json:"traffic_limit_bytes,omitempty"` // 0 = unlimited; bidirectional (rx+tx) cap in bytes
+	TrafficUsedRx     int64          `json:"traffic_used_rx,omitempty"`     // Persisted cumulative RX bytes
+	TrafficUsedTx     int64          `json:"traffic_used_tx,omitempty"`     // Persisted cumulative TX bytes
+	LastKernelRx      int64          `json:"last_kernel_rx,omitempty"`      // Last observed wg dump RX counter
+	LastKernelTx      int64          `json:"last_kernel_tx,omitempty"`      // Last observed wg dump TX counter
+	CreatedAt         time.Time      `json:"created_at"`
+	LastHandshakeAt   time.Time      `json:"last_handshake_at,omitempty"`
+	ExpiredAt         time.Time      `json:"expired_at,omitempty"`
+	Remark            string         `json:"remark,omitempty"`
 }
 
 // WGConfig holds host WireGuard IPv6 distribution settings and peers.
 type WGConfig struct {
-	Enabled               bool           `json:"enabled"`
-	Interface             string         `json:"interface"`               // Default: "wg-v6"
-	ListenPort            int            `json:"listen_port"`             // Default: 51820
-	Endpoint              string         `json:"endpoint"`                // Public IPv4/domain:port reachable by remote servers
-	PanelBaseURL          string         `json:"panel_base_url"`          // Base URL used in generated curl commands
-	ParentCIDR            string         `json:"parent_cidr"`             // Verified IPv6 prefix, e.g. 2401:b60:e0da:3e::/64
-	ParentInterface       string         `json:"parent_interface"`        // Outbound host NIC, e.g. ens18
-	ServerPrivateKey      string         `json:"server_private_key"`      // Redacted in API responses
-	ServerPublicKey       string         `json:"server_public_key"`
-	MTU                   int            `json:"mtu"`                     // Default: 1420
-	StaleDays             int            `json:"stale_days"`              // Default: 3 (0 disables auto-expiry)
-	EnrollEnabled         bool           `json:"enroll_enabled"`          // Allow self-provisioning endpoint
-	EnrollSecret          string         `json:"enroll_secret,omitempty"` // Secret token for /api/wg/enroll
-	EnrollDefaultPrefix   int            `json:"enroll_default_prefix"`   // Default: 128 (/128 single IP)
-	EnrollDefaultPriority WGPriorityMode `json:"enroll_default_priority"` // Default: deprecated
-	EnrollMaxPeers        int            `json:"enroll_max_peers"`        // Default: 50
-	PrefixProbe           WGPrefixProbe  `json:"prefix_probe"`
-	Peers                 []WGPeer       `json:"peers"`
+	Enabled                     bool           `json:"enabled"`
+	Interface                   string         `json:"interface"`               // Default: "wg-v6"
+	ListenPort                  int            `json:"listen_port"`             // Default: 51820
+	Endpoint                    string         `json:"endpoint"`                // Public IPv4/domain:port reachable by remote servers
+	PanelBaseURL                string         `json:"panel_base_url"`          // Base URL used in generated curl commands
+	ParentCIDR                  string         `json:"parent_cidr"`             // Verified IPv6 prefix, e.g. 2401:b60:e0da:3e::/64
+	ParentInterface             string         `json:"parent_interface"`        // Outbound host NIC, e.g. ens18
+	ServerPrivateKey            string         `json:"server_private_key"`      // Redacted in API responses
+	ServerPublicKey             string         `json:"server_public_key"`
+	MTU                         int            `json:"mtu"`                     // Default: 1420
+	StaleDays                   int            `json:"stale_days"`              // Default: 3 (0 disables auto-expiry)
+	EnrollEnabled               bool           `json:"enroll_enabled"`          // Allow self-provisioning endpoint
+	EnrollSecret                string         `json:"enroll_secret,omitempty"` // Secret token for /api/wg/enroll
+	EnrollDefaultPrefix         int            `json:"enroll_default_prefix"`   // Default: 128 (/128 single IP)
+	EnrollDefaultPriority       WGPriorityMode `json:"enroll_default_priority"` // Default: deprecated
+	EnrollMaxPeers              int            `json:"enroll_max_peers"`        // Default: 50
+	EnrollDefaultTrafficLimitGB float64        `json:"enroll_default_traffic_limit_gb,omitempty"` // Default: 0 (unlimited)
+	PrefixProbe                 WGPrefixProbe  `json:"prefix_probe"`
+	Peers                       []WGPeer       `json:"peers"`
 }
 
 // AppState is the persisted root state saved to JSON.

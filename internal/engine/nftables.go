@@ -43,8 +43,18 @@ func (n *NftablesEngine) ScriptPath() string {
 }
 
 // BuildScript generates an atomic nftables script and returns (script, resolvedMap, activeRuleCount, error).
-func (n *NftablesEngine) BuildScript(settings model.Settings, rules []model.Rule) (string, map[string]string, int, error) {
+// Global protected ports (SSH/panel/settings.ProtectedPorts) are applied ONLY to wildcard
+// listeners (0.0.0.0 / ::) and host primary IPs; dedicated non-primary sub-IPs only exclude
+// ports explicitly specified in rule.ExcludePorts.
+func (n *NftablesEngine) BuildScript(settings model.Settings, rules []model.Rule, primaryIPs ...string) (string, map[string]string, int, error) {
 	resolvedMap := make(map[string]string)
+	primarySet := make(map[netip.Addr]struct{}, len(primaryIPs))
+	for _, raw := range primaryIPs {
+		ipStr := strings.Split(strings.TrimSpace(raw), "/")[0]
+		if a, err := netip.ParseAddr(strings.TrimSpace(ipStr)); err == nil {
+			primarySet[a.Unmap()] = struct{}{}
+		}
+	}
 
 	var preLines []string
 	var postLines []string
@@ -86,7 +96,11 @@ func (n *NftablesEngine) BuildScript(settings model.Settings, rules []model.Rule
 		}
 
 		protos := expandProtos(rule.Protocol)
-		excluded := collectExcludedPorts(settings, rule)
+		applyGlobalProtection := isWildcard
+		if !isWildcard {
+			_, applyGlobalProtection = primarySet[listenAddr.Unmap()]
+		}
+		excluded := collectExcludedPorts(settings, rule, applyGlobalProtection)
 
 		for _, proto := range protos {
 			matchParts := []string{}
@@ -186,11 +200,11 @@ func (n *NftablesEngine) BuildScript(settings model.Settings, rules []model.Rule
 }
 
 // Apply writes the nftables script and atomically loads it with `nft -f`.
-func (n *NftablesEngine) Apply(settings model.Settings, rules []model.Rule) (map[string]string, error) {
+func (n *NftablesEngine) Apply(settings model.Settings, rules []model.Rule, primaryIPs ...string) (map[string]string, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	script, resolvedMap, count, err := n.BuildScript(settings, rules)
+	script, resolvedMap, count, err := n.BuildScript(settings, rules, primaryIPs...)
 	if err != nil {
 		n.lastError = err.Error()
 		return nil, err
@@ -312,17 +326,19 @@ func expandProtos(p model.Protocol) []string {
 	}
 }
 
-func collectExcludedPorts(settings model.Settings, rule model.Rule) []int {
+func collectExcludedPorts(settings model.Settings, rule model.Rule, applyGlobalProtection bool) []int {
 	set := make(map[int]struct{})
-	if settings.SSHPort > 0 {
-		set[settings.SSHPort] = struct{}{}
-	}
-	if settings.PanelPort > 0 {
-		set[settings.PanelPort] = struct{}{}
-	}
-	for _, p := range settings.ProtectedPorts {
-		if p >= 1 && p <= 65535 {
-			set[p] = struct{}{}
+	if applyGlobalProtection {
+		if settings.SSHPort > 0 {
+			set[settings.SSHPort] = struct{}{}
+		}
+		if settings.PanelPort > 0 {
+			set[settings.PanelPort] = struct{}{}
+		}
+		for _, p := range settings.ProtectedPorts {
+			if p >= 1 && p <= 65535 {
+				set[p] = struct{}{}
+			}
 		}
 	}
 	if strings.TrimSpace(rule.ExcludePorts) != "" {

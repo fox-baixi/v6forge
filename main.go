@@ -170,9 +170,9 @@ func main() {
 		}
 	}()
 
-	// Background WireGuard peer liveness & 3-day auto-expiration watcher
+	// Background WireGuard peer liveness, traffic quota & auto-expiration watcher
 	go func() {
-		ticker := time.NewTicker(5 * time.Minute)
+		ticker := time.NewTicker(1 * time.Minute)
 		defer ticker.Stop()
 		for {
 			select {

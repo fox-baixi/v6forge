@@ -56,8 +56,18 @@ func TestNftablesBuildScriptFullPortIPv6(t *testing.T) {
 	}
 	rules := []model.Rule{
 		{
-			ID:         "n1",
-			Name:       "Full Port IPv6",
+			ID:         "n-primary",
+			Name:       "Primary Full Port IPv6",
+			Enabled:    true,
+			Engine:     model.EngineNftables,
+			Protocol:   model.ProtoBoth,
+			ListenIP:   "2001:db8:1:2::1",
+			PortMode:   model.PortModeAll,
+			RemoteHost: "2001:db8:9:9::1",
+		},
+		{
+			ID:         "n-sub",
+			Name:       "Sub IP Full Port IPv6",
 			Enabled:    true,
 			Engine:     model.EngineNftables,
 			Protocol:   model.ProtoBoth,
@@ -66,22 +76,50 @@ func TestNftablesBuildScriptFullPortIPv6(t *testing.T) {
 			ThroughIP:  "2001:db8:1:2::99",
 			RemoteHost: "2001:db8:9:9::1",
 		},
+		{
+			ID:           "n-sub-excl",
+			Name:         "Sub IP With Rule Exclude",
+			Enabled:      true,
+			Engine:       model.EngineNftables,
+			Protocol:     model.ProtoTCP,
+			ListenIP:     "2001:db8:1:2::11",
+			PortMode:     model.PortModeAll,
+			ExcludePorts: "443",
+			RemoteHost:   "2001:db8:9:9::1",
+		},
+		{
+			ID:         "n-wildcard",
+			Name:       "Wildcard Full Port IPv6",
+			Enabled:    true,
+			Engine:     model.EngineNftables,
+			Protocol:   model.ProtoTCP,
+			ListenIP:   "::",
+			PortMode:   model.PortModeAll,
+			RemoteHost: "2001:db8:9:9::1",
+		},
 	}
 
-	script, resolved, count, err := ne.BuildScript(settings, rules)
+	script, resolved, count, err := ne.BuildScript(settings, rules, "2001:db8:1:2::1")
 	if err != nil {
 		t.Fatalf("BuildScript failed: %v", err)
 	}
-	if count != 1 {
-		t.Fatalf("expected 1 rule, got %d", count)
+	if count != 4 {
+		t.Fatalf("expected 4 rules, got %d", count)
 	}
-	if resolved["n1"] != "2001:db8:9:9::1" {
-		t.Fatalf("unexpected resolved ip: %s", resolved["n1"])
+	if resolved["n-sub"] != "2001:db8:9:9::1" {
+		t.Fatalf("unexpected resolved ip: %s", resolved["n-sub"])
 	}
 	for _, want := range []string{
 		"table inet v6forge",
-		"ip6 daddr 2001:db8:1:2::10 tcp dport != { 22, 8090 } dnat ip6 to 2001:db8:9:9::1",
+		// Primary IP gets global protected ports (22, 8090)
+		"ip6 daddr 2001:db8:1:2::1 tcp dport != { 22, 8090 } dnat ip6 to 2001:db8:9:9::1",
+		// Non-primary sub-IP with no ExcludePorts forwards ALL ports (no 22/8090 exclusion)
+		"ip6 daddr 2001:db8:1:2::10 meta l4proto tcp dnat ip6 to 2001:db8:9:9::1",
 		"ip6 daddr 2001:db8:9:9::1 meta l4proto tcp snat ip6 to 2001:db8:1:2::99",
+		// Non-primary sub-IP with explicit ExcludePorts excludes ONLY 443
+		"ip6 daddr 2001:db8:1:2::11 tcp dport != { 443 } dnat ip6 to 2001:db8:9:9::1",
+		// Wildcard listener gets global protected ports
+		"tcp dport != { 22, 8090 } dnat ip6 to 2001:db8:9:9::1 comment \"rule:n-wildcard\"",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("expected script to contain %s\ngot:\n%s", want, script)

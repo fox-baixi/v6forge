@@ -667,7 +667,8 @@ func TestWireGuardNegotiateReverseAndUnenroll(t *testing.T) {
 	}
 	kvBody := negRec.Body.String()
 	for _, want := range []string{
-		"ASSIGNED_CIDR=2401:b60:e0da:3e::1000/128",
+		"ASSIGNED_CIDR=2401:b60:e0da:3e:",
+		"/128",
 		"SERVER_V4_EP=82.47.32.98:23456",
 		"CONNECT_MODE=auto",
 		"PRIORITY=deprecated",
@@ -903,5 +904,137 @@ func TestFilterHostInterfacesAndWGIPConflictGuard(t *testing.T) {
 		t.Fatalf("expected generated IPs to skip WG /80 and start at :2::, got %+v", genResp.Added)
 	}
 }
+
+func TestWireGuardTrafficLimitPeerAndAutoDiscovery(t *testing.T) {
+	_, st, h := newTestServer(t, "admin", "StrongPass!2026")
+	clientIP := "203.0.113.95:1234"
+	loginRec := postJSON(t, h, http.MethodPost, "/api/login", map[string]string{
+		"username": "admin",
+		"password": "StrongPass!2026",
+	}, clientIP)
+	cookie := loginRec.Result().Cookies()[0]
+
+	// Mark /64 probe passed
+	_, _ = st.UpdateWGConfig(func(c *model.WGConfig) error {
+		c.ParentCIDR = "2401:b60:e0da:3e::/64"
+		c.ParentInterface = "eth0"
+		c.PrefixProbe = model.WGPrefixProbe{Passed: true, Prefix: "2401:b60:e0da:3e::/64"}
+		return nil
+	})
+
+	// 1. Configure auto-discovery with default traffic limit = 20 GB
+	cfgRec := postJSON(t, h, http.MethodPut, "/api/wg/config", map[string]any{
+		"enabled":                         true,
+		"enroll_enabled":                  true,
+		"enroll_secret":                   "traffic-secret-1234",
+		"enroll_default_prefix":           80,
+		"enroll_default_priority":         "auto",
+		"enroll_max_peers":                20,
+		"enroll_default_traffic_limit_gb": 20,
+	}, clientIP, cookie)
+	if cfgRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/wg/config failed: %d (%s)", cfgRec.Code, cfgRec.Body.String())
+	}
+
+	// 2. Manual peer add with 10 GB limit and unlimited (0)
+	addRec := postJSON(t, h, http.MethodPost, "/api/wg/peers", map[string]any{
+		"name":             "manual-10g",
+		"prefix_len":       80,
+		"traffic_limit_gb": 10,
+	}, clientIP, cookie)
+	if addRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/wg/peers failed: %d (%s)", addRec.Code, addRec.Body.String())
+	}
+	var addResp struct {
+		Peer model.WGPeer `json:"peer"`
+	}
+	if err := json.Unmarshal(addRec.Body.Bytes(), &addResp); err != nil {
+		t.Fatalf("decode add peer: %v", err)
+	}
+	if addResp.Peer.TrafficLimitBytes != 10*1024*1024*1024 {
+		t.Fatalf("expected 10 GiB limit, got %d", addResp.Peer.TrafficLimitBytes)
+	}
+
+	// 3. GET /api/wg/enroll script carries default 20 GB and respects tighter query override (5 GB)
+	req := httptest.NewRequest(http.MethodGet, "/api/wg/enroll?token=traffic-secret-1234&traffic_limit_gb=5", nil)
+	req.RemoteAddr = "198.51.100.81:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "REQ_TRAFFIC_LIMIT_GB=5") {
+		t.Fatalf("expected enroll script with REQ_TRAFFIC_LIMIT_GB=5, got %d", rec.Code)
+	}
+
+	// 4. Auto-discovery enroll without explicit limit inherits 20 GB; tighter 5 GB applies; 999 GB capped at server default 20 GB
+	_, pub1, _ := wg.GenerateKeyPair()
+	_, pub2, _ := wg.GenerateKeyPair()
+	en1 := postJSON(t, h, http.MethodPost, "/api/wg/enroll", map[string]any{
+		"token":            "traffic-secret-1234",
+		"name":             "ad-default",
+		"public_key":       pub1,
+		"traffic_limit_gb": 999,
+		"format":           "negotiate",
+	}, "198.51.100.82:1234")
+	if en1.Code != http.StatusOK {
+		t.Fatalf("enroll ad-default failed: %d (%s)", en1.Code, en1.Body.String())
+	}
+	en2 := postJSON(t, h, http.MethodPost, "/api/wg/enroll", map[string]any{
+		"token":            "traffic-secret-1234",
+		"name":             "ad-5g",
+		"public_key":       pub2,
+		"traffic_limit_gb": 5,
+		"format":           "negotiate",
+	}, "198.51.100.83:1234")
+	if en2.Code != http.StatusOK {
+		t.Fatalf("enroll ad-5g failed: %d (%s)", en2.Code, en2.Body.String())
+	}
+	peers := st.WGConfig().Peers
+	var p1, p2 model.WGPeer
+	for _, p := range peers {
+		if p.Name == "ad-default" {
+			p1 = p
+		}
+		if p.Name == "ad-5g" {
+			p2 = p
+		}
+	}
+	if p1.TrafficLimitBytes != 20*1024*1024*1024 {
+		t.Fatalf("expected ad-default capped at 20 GiB, got %d", p1.TrafficLimitBytes)
+	}
+	if p2.TrafficLimitBytes != 5*1024*1024*1024 {
+		t.Fatalf("expected ad-5g limit 5 GiB, got %d", p2.TrafficLimitBytes)
+	}
+
+	// 5. Mark p2 quota_exceeded: re-enroll must be rejected, enabling without reset must be rejected, enabling with reset_traffic succeeds
+	_, _ = st.UpdateWGPeer(p2.ID, func(p *model.WGPeer) error {
+		p.TrafficUsedRx = 3 * 1024 * 1024 * 1024
+		p.TrafficUsedTx = 2 * 1024 * 1024 * 1024
+		p.Enabled = false
+		p.Status = "quota_exceeded"
+		return nil
+	})
+	reEnroll := postJSON(t, h, http.MethodPost, "/api/wg/enroll", map[string]any{
+		"token":      "traffic-secret-1234",
+		"name":       "ad-5g",
+		"public_key": pub2,
+		"format":     "negotiate",
+	}, "198.51.100.83:1234")
+	if reEnroll.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 blocking quota_exceeded re-enroll, got %d", reEnroll.Code)
+	}
+	badEnable := postJSON(t, h, http.MethodPut, "/api/wg/peers/"+p2.ID, map[string]any{
+		"enabled": true,
+	}, clientIP, cookie)
+	if badEnable.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting enable without quota reset, got %d (%s)", badEnable.Code, badEnable.Body.String())
+	}
+	okReset := postJSON(t, h, http.MethodPut, "/api/wg/peers/"+p2.ID, map[string]any{
+		"enabled":       true,
+		"reset_traffic": true,
+	}, clientIP, cookie)
+	if okReset.Code != http.StatusOK {
+		t.Fatalf("expected 200 enabling after reset_traffic, got %d (%s)", okReset.Code, okReset.Body.String())
+	}
+}
+
 
 

@@ -225,9 +225,10 @@ func (s *Server) handleWGUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		EnrollEnabled         bool                 `json:"enroll_enabled"`
 		EnrollSecret          *string              `json:"enroll_secret,omitempty"`
 		RotateEnrollSecret    bool                 `json:"rotate_enroll_secret"`
-		EnrollDefaultPrefix   int                  `json:"enroll_default_prefix"`
-		EnrollDefaultPriority model.WGPriorityMode `json:"enroll_default_priority"`
-		EnrollMaxPeers        int                  `json:"enroll_max_peers"`
+		EnrollDefaultPrefix         int                  `json:"enroll_default_prefix"`
+		EnrollDefaultPriority       model.WGPriorityMode `json:"enroll_default_priority"`
+		EnrollMaxPeers              int                  `json:"enroll_max_peers"`
+		EnrollDefaultTrafficLimitGB *float64             `json:"enroll_default_traffic_limit_gb,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -289,6 +290,16 @@ func (s *Server) handleWGUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		if req.EnrollMaxPeers >= 1 && req.EnrollMaxPeers <= 1000 {
 			c.EnrollMaxPeers = req.EnrollMaxPeers
 		}
+		if req.EnrollDefaultTrafficLimitGB != nil {
+			if _, err := wg.GBToBytes(*req.EnrollDefaultTrafficLimitGB); err != nil {
+				return err
+			}
+			if *req.EnrollDefaultTrafficLimitGB <= 0 {
+				c.EnrollDefaultTrafficLimitGB = 0
+			} else {
+				c.EnrollDefaultTrafficLimitGB = *req.EnrollDefaultTrafficLimitGB
+			}
+		}
 		if req.RotateEnrollSecret {
 			sec, err := auth.GenerateSecret(24)
 			if err != nil {
@@ -349,10 +360,11 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		PrefixLen    int                  `json:"prefix_len"`
 		Priority     model.WGPriorityMode `json:"priority"`
 		ConnectMode  model.WGConnectMode  `json:"connect_mode"`  // auto (default), forward, reverse
-		PeerEndpoint string               `json:"peer_endpoint"` // required for manual reverse mode
-		PeerPort     int                  `json:"peer_port"`     // default 51820
-		CustomCIDR   string               `json:"custom_cidr,omitempty"`
-		Remark       string               `json:"remark,omitempty"`
+		PeerEndpoint   string               `json:"peer_endpoint"` // required for manual reverse mode
+		PeerPort       int                  `json:"peer_port"`     // default 51820
+		TrafficLimitGB float64              `json:"traffic_limit_gb,omitempty"`
+		CustomCIDR     string               `json:"custom_cidr,omitempty"`
+		Remark         string               `json:"remark,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -396,6 +408,11 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 	peerPort := req.PeerPort
 	if peerPort <= 0 || peerPort > 65535 {
 		peerPort = 51820
+	}
+	trafficLimitBytes, err := wg.GBToBytes(req.TrafficLimitGB)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	peerEp := strings.TrimSpace(req.PeerEndpoint)
 	if connMode == model.WGConnectReverse {
@@ -450,20 +467,21 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	peer, err := s.store.AddWGPeer(model.WGPeer{
-		Name:          name,
-		Enabled:       true,
-		Status:        "active",
-		AssignedCIDR:  assignedCIDR,
-		ClientIP:      clientIP,
-		Priority:      prio,
-		ConnectMode:   connMode,
-		NegotiatedVia: negVia,
-		PeerEndpoint:  peerEp,
-		PeerPort:      peerPort,
-		PublicKey:     pubKey,
-		PrivateKey:    privKey,
-		PresharedKey:  psk,
-		Remark:        strings.TrimSpace(req.Remark),
+		Name:              name,
+		Enabled:           true,
+		Status:            "active",
+		AssignedCIDR:      assignedCIDR,
+		ClientIP:          clientIP,
+		Priority:          prio,
+		ConnectMode:       connMode,
+		NegotiatedVia:     negVia,
+		PeerEndpoint:      peerEp,
+		PeerPort:          peerPort,
+		PublicKey:         pubKey,
+		PrivateKey:        privKey,
+		PresharedKey:      psk,
+		TrafficLimitBytes: trafficLimitBytes,
+		Remark:            strings.TrimSpace(req.Remark),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -506,13 +524,15 @@ func (s *Server) handleWGUpdatePeer(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	var req struct {
-		Name         *string               `json:"name,omitempty"`
-		Enabled      *bool                 `json:"enabled,omitempty"`
-		Priority     *model.WGPriorityMode `json:"priority,omitempty"`
-		ConnectMode  *model.WGConnectMode  `json:"connect_mode,omitempty"`
-		PeerEndpoint *string               `json:"peer_endpoint,omitempty"`
-		PeerPort     *int                  `json:"peer_port,omitempty"`
-		Remark       *string               `json:"remark,omitempty"`
+		Name           *string               `json:"name,omitempty"`
+		Enabled        *bool                 `json:"enabled,omitempty"`
+		Priority       *model.WGPriorityMode `json:"priority,omitempty"`
+		ConnectMode    *model.WGConnectMode  `json:"connect_mode,omitempty"`
+		PeerEndpoint   *string               `json:"peer_endpoint,omitempty"`
+		PeerPort       *int                  `json:"peer_port,omitempty"`
+		TrafficLimitGB *float64              `json:"traffic_limit_gb,omitempty"`
+		ResetTraffic   bool                  `json:"reset_traffic,omitempty"`
+		Remark         *string               `json:"remark,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求格式错误")
@@ -553,15 +573,34 @@ func (s *Server) handleWGUpdatePeer(w http.ResponseWriter, r *http.Request) {
 				p.PeerEndpoint = ""
 			}
 		}
+		if req.ResetTraffic {
+			p.TrafficUsedRx = 0
+			p.TrafficUsedTx = 0
+		}
+		if req.TrafficLimitGB != nil {
+			limitBytes, err := wg.GBToBytes(*req.TrafficLimitGB)
+			if err != nil {
+				return err
+			}
+			p.TrafficLimitBytes = limitBytes
+		}
 		if req.Enabled != nil {
-			p.Enabled = *req.Enabled
 			if *req.Enabled {
+				if p.TrafficLimitBytes > 0 && (p.TrafficUsedRx+p.TrafficUsedTx) >= p.TrafficLimitBytes {
+					return errors.New("该节点已达流量上限，请先提高流量限制、留空取消限制或勾选「重置已用流量」后再启用")
+				}
+				p.Enabled = true
 				p.Status = "active"
 				p.ExpiredAt = time.Time{}
 				p.LastHandshakeAt = time.Now().UTC()
 			} else {
+				p.Enabled = false
 				p.Status = "disabled"
 			}
+		} else if p.Enabled && p.Status == "active" && p.TrafficLimitBytes > 0 && (p.TrafficUsedRx+p.TrafficUsedTx) >= p.TrafficLimitBytes {
+			p.Enabled = false
+			p.Status = "quota_exceeded"
+			p.ExpiredAt = time.Now().UTC()
 		}
 		return nil
 	})
@@ -666,6 +705,7 @@ func (s *Server) handleWGPeerConfig(w http.ResponseWriter, r *http.Request) {
 		"connect_mode":          target.ConnectMode,
 		"negotiated_via":        target.NegotiatedVia,
 		"auto_enrolled":         target.AutoEnrolled,
+		"traffic_limit_bytes":   target.TrafficLimitBytes,
 		"client_config":         clientConf,
 		"install_script":        installScript,
 		"online_cmd":            onlineCmd,
@@ -775,7 +815,8 @@ func (s *Server) handleWGPeerScript(w http.ResponseWriter, r *http.Request) {
 		if port <= 0 {
 			port = 51820
 		}
-		script = wg.BuildEnrollBootstrapScript(baseURL, matched.DownloadToken, matched.Name, matched.Priority, bits, model.WGConnectAuto, port, matched.PrivateKey)
+		limitGB := float64(matched.TrafficLimitBytes) / float64(1024*1024*1024)
+		script = wg.BuildEnrollBootstrapScript(baseURL, matched.DownloadToken, matched.Name, matched.Priority, bits, model.WGConnectAuto, port, limitGB, matched.PrivateKey)
 	} else {
 		script, err = wg.BuildPeerInstallScript(cfg, *matched)
 		if err != nil {
@@ -847,6 +888,14 @@ func (s *Server) handleWGEnrollScript(w http.ResponseWriter, r *http.Request) {
 			peerPort = n
 		}
 	}
+	trafficLimitGB := cfg.EnrollDefaultTrafficLimitGB
+	if rawTraffic := strings.TrimSpace(r.URL.Query().Get("traffic_limit_gb")); rawTraffic != "" {
+		if v, err := strconv.ParseFloat(rawTraffic, 64); err == nil && v > 0 {
+			if _, bErr := wg.GBToBytes(v); bErr == nil && (trafficLimitGB <= 0 || v < trafficLimitGB) {
+				trafficLimitGB = v
+			}
+		}
+	}
 
 	fixedPriv := ""
 	if matchedPeer != nil {
@@ -856,7 +905,7 @@ func (s *Server) handleWGEnrollScript(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	script := wg.BuildEnrollBootstrapScript(baseURL, token, name, prio, prefixLen, connMode, peerPort, fixedPriv)
+	script := wg.BuildEnrollBootstrapScript(baseURL, token, name, prio, prefixLen, connMode, peerPort, trafficLimitGB, fixedPriv)
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(script))
@@ -944,14 +993,15 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Token       string               `json:"token"`
-		Name        string               `json:"name"`
-		PublicKey   string               `json:"public_key"`
-		Priority    model.WGPriorityMode `json:"priority"`
-		PrefixLen   int                  `json:"prefix_len"`
-		ConnectMode model.WGConnectMode  `json:"connect_mode"`
-		PeerPort    int                  `json:"peer_port"`
-		Format      string               `json:"format"` // "negotiate" or default (wg.conf)
+		Token          string               `json:"token"`
+		Name           string               `json:"name"`
+		PublicKey      string               `json:"public_key"`
+		Priority       model.WGPriorityMode `json:"priority"`
+		PrefixLen      int                  `json:"prefix_len"`
+		ConnectMode    model.WGConnectMode  `json:"connect_mode"`
+		PeerPort       int                  `json:"peer_port"`
+		TrafficLimitGB float64              `json:"traffic_limit_gb,omitempty"`
+		Format         string               `json:"format"` // "negotiate" or default (wg.conf)
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
@@ -997,6 +1047,10 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "公钥与预创建节点不匹配", http.StatusForbidden)
 			return
 		}
+		if matchedPeer.Status == "quota_exceeded" || (matchedPeer.TrafficLimitBytes > 0 && (matchedPeer.TrafficUsedRx+matchedPeer.TrafficUsedTx) >= matchedPeer.TrafficLimitBytes) {
+			http.Error(w, "该节点已达流量上限，请联系管理员重置或调整限额", http.StatusForbidden)
+			return
+		}
 		updated, err := s.store.UpdateWGPeer(matchedPeer.ID, func(p *model.WGPeer) error {
 			p.Enabled = true
 			p.Status = "active"
@@ -1027,6 +1081,10 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 	// Idempotent re-enroll if the same remote server (same public key) re-runs the script
 	for _, existing := range cfg.Peers {
 		if existing.PublicKey == pubKey {
+			if existing.Status == "quota_exceeded" || (existing.TrafficLimitBytes > 0 && (existing.TrafficUsedRx+existing.TrafficUsedTx) >= existing.TrafficLimitBytes) {
+				http.Error(w, "该节点已达流量上限，请联系管理员重置或调整限额", http.StatusForbidden)
+				return
+			}
 			updated, err := s.store.UpdateWGPeer(existing.ID, func(p *model.WGPeer) error {
 				if name := strings.TrimSpace(req.Name); name != "" {
 					p.Name = name
@@ -1077,6 +1135,22 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 		prefixLen = 128
 	}
 
+	effectiveLimitGB := cfg.EnrollDefaultTrafficLimitGB
+	if req.TrafficLimitGB > 0 {
+		if _, err := wg.GBToBytes(req.TrafficLimitGB); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if effectiveLimitGB <= 0 || req.TrafficLimitGB < effectiveLimitGB {
+			effectiveLimitGB = req.TrafficLimitGB
+		}
+	}
+	trafficLimitBytes, err := wg.GBToBytes(effectiveLimitGB)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
 	var exclude []string
 	if s.netMgr != nil {
 		_, _, exclude = s.protectedIPSets()
@@ -1098,18 +1172,19 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	peer, err := s.store.AddWGPeer(model.WGPeer{
-		Name:         name,
-		Enabled:      true,
-		Status:       "active",
-		AssignedCIDR: assignedCIDR,
-		ClientIP:     peerClientIP,
-		Priority:     prio,
-		ConnectMode:  connMode,
-		PeerPort:     peerPort,
-		PublicKey:    pubKey,
-		PresharedKey: psk,
-		AutoEnrolled: true,
-		Remark:       fmt.Sprintf("主动接入 (%s)", clientIP),
+		Name:              name,
+		Enabled:           true,
+		Status:            "active",
+		AssignedCIDR:      assignedCIDR,
+		ClientIP:          peerClientIP,
+		Priority:          prio,
+		ConnectMode:       connMode,
+		PeerPort:          peerPort,
+		PublicKey:         pubKey,
+		PresharedKey:      psk,
+		AutoEnrolled:      true,
+		TrafficLimitBytes: trafficLimitBytes,
+		Remark:            fmt.Sprintf("主动接入 (%s)", clientIP),
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

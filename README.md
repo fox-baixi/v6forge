@@ -29,11 +29,19 @@ curl -fsSL https://raw.githubusercontent.com/fox-baixi/v6forge/main/scripts/inst
 
 ## 卸载
 
+卸载面板：
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/fox-baixi/v6forge/main/scripts/uninstall.sh | sudo bash
 ```
 
 > 可在命令前加 `KEEP_DATA=1` 或 `KEEP_REALM=1` 保留数据或 `realm`。
+
+卸载已接入的分发节点：
+
+```bash
+sudo wg-v6-uninstall
+```
 
 ## 从源码编译
 

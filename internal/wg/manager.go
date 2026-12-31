@@ -2,9 +2,11 @@ package wg
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/big"
 	"net/netip"
 	"os"
@@ -462,8 +464,29 @@ func (m *Manager) stopNDPPDLocked() {
 	}
 }
 
-// SyncLiveness reads live WireGuard handshake timestamps, persists progress, and
-// automatically expires (revokes) any active peer inactive longer than StaleDays (default 3 days).
+const bytesPerGiB = 1024 * 1024 * 1024
+
+// GBToBytes converts a traffic quota in GB (GiB) to bytes; <= 0 means unlimited (0).
+func GBToBytes(gb float64) (int64, error) {
+	if math.IsNaN(gb) || math.IsInf(gb, 0) || gb < 0 {
+		return 0, errors.New("流量限制不能为负数或无效数值")
+	}
+	if gb == 0 {
+		return 0, nil
+	}
+	if gb > 1048576 {
+		return 0, errors.New("流量限制过大（最大 1048576 GB）")
+	}
+	b := int64(math.Round(gb * float64(bytesPerGiB)))
+	if b <= 0 {
+		b = 1
+	}
+	return b, nil
+}
+
+// SyncLiveness reads live WireGuard handshake timestamps and traffic counters, persists progress,
+// automatically disables peers that exceed their traffic quota, and expires active peers inactive
+// longer than StaleDays (default 3 days).
 func (m *Manager) SyncLiveness(now time.Time) int {
 	cfg := m.store.WGConfig()
 	if len(cfg.Peers) == 0 {
@@ -478,26 +501,82 @@ func (m *Manager) SyncLiveness(now time.Time) int {
 			}
 		}
 	}
+	return m.syncLivenessWithLive(now, liveMap)
+}
 
-	expiredCount := 0
+func (m *Manager) syncLivenessWithLive(now time.Time, liveMap map[string]PeerLiveStats) int {
+	cfg := m.store.WGConfig()
+	if len(cfg.Peers) == 0 {
+		return 0
+	}
+
+	revokedCount := 0
 	changed := false
 	staleLimit := time.Duration(cfg.StaleDays) * 24 * time.Hour
+	const persistDeltaThreshold = 1 << 20 // 1 MiB
 
 	_, err := m.store.UpdateWGConfig(func(c *model.WGConfig) error {
 		for i := range c.Peers {
 			p := &c.Peers[i]
-			if live, ok := liveMap[p.PublicKey]; ok && live.LatestHandshake > 0 {
-				hsTime := time.Unix(live.LatestHandshake, 0).UTC()
-				if hsTime.After(p.LastHandshakeAt) {
-					// Persist if first handshake or advanced by >= 5 minutes
-					if p.LastHandshakeAt.IsZero() || hsTime.Sub(p.LastHandshakeAt) >= 5*time.Minute {
-						p.LastHandshakeAt = hsTime
-						changed = true
+			if live, ok := liveMap[p.PublicKey]; ok {
+				if live.LatestHandshake > 0 {
+					hsTime := time.Unix(live.LatestHandshake, 0).UTC()
+					if hsTime.After(p.LastHandshakeAt) {
+						// Persist if first handshake or advanced by >= 5 minutes
+						if p.LastHandshakeAt.IsZero() || hsTime.Sub(p.LastHandshakeAt) >= 5*time.Minute {
+							p.LastHandshakeAt = hsTime
+							changed = true
+						}
 					}
+				}
+
+				// Accumulate traffic delta (if either kernel counter dropped, interface reset both)
+				counterReset := live.RxBytes < p.LastKernelRx || live.TxBytes < p.LastKernelTx
+				var deltaRx, deltaTx int64
+				if counterReset {
+					deltaRx = live.RxBytes
+					deltaTx = live.TxBytes
+				} else {
+					deltaRx = live.RxBytes - p.LastKernelRx
+					deltaTx = live.TxBytes - p.LastKernelTx
+				}
+				if deltaRx < 0 {
+					deltaRx = 0
+				}
+				if deltaTx < 0 {
+					deltaTx = 0
+				}
+				nextRx := p.TrafficUsedRx + deltaRx
+				nextTx := p.TrafficUsedTx + deltaTx
+				nextTotal := nextRx + nextTx
+				hitQuota := p.Enabled && p.Status == "active" && p.TrafficLimitBytes > 0 && nextTotal >= p.TrafficLimitBytes
+
+				if counterReset || hitQuota || (deltaRx+deltaTx) >= persistDeltaThreshold {
+					p.TrafficUsedRx = nextRx
+					p.TrafficUsedTx = nextTx
+					p.LastKernelRx = live.RxBytes
+					p.LastKernelTx = live.TxBytes
+					changed = true
 				}
 			}
 
-			if !p.Enabled || p.Status != "active" || staleLimit <= 0 {
+			if !p.Enabled || p.Status != "active" {
+				continue
+			}
+
+			// Enforce traffic quota if configured (> 0)
+			if p.TrafficLimitBytes > 0 && (p.TrafficUsedRx+p.TrafficUsedTx) >= p.TrafficLimitBytes {
+				p.Enabled = false
+				p.Status = "quota_exceeded"
+				p.ExpiredAt = now.UTC()
+				revokedCount++
+				changed = true
+				log.Printf("[wg] peer %q (%s) exceeded traffic limit (%d / %d bytes), disabled",
+					p.Name, p.AssignedCIDR, p.TrafficUsedRx+p.TrafficUsedTx, p.TrafficLimitBytes)
+				continue
+			}
+
+			if staleLimit <= 0 {
 				continue
 			}
 			ref := p.LastHandshakeAt
@@ -508,7 +587,7 @@ func (m *Manager) SyncLiveness(now time.Time) int {
 				p.Enabled = false
 				p.Status = "expired"
 				p.ExpiredAt = now.UTC()
-				expiredCount++
+				revokedCount++
 				changed = true
 				log.Printf("[wg] peer %q (%s) expired after %d days of inactivity", p.Name, p.AssignedCIDR, c.StaleDays)
 			}
@@ -521,12 +600,12 @@ func (m *Manager) SyncLiveness(now time.Time) int {
 	if err != nil && !errors.Is(err, errNoChange) {
 		log.Printf("[wg] SyncLiveness persist warning: %v", err)
 	}
-	if expiredCount > 0 && cfg.Enabled {
+	if revokedCount > 0 && cfg.Enabled {
 		if err := m.Apply(); err != nil {
 			log.Printf("[wg] SyncLiveness apply warning: %v", err)
 		}
 	}
-	return expiredCount
+	return revokedCount
 }
 
 var errNoChange = errors.New("no change")
@@ -667,7 +746,20 @@ func FormatEndpoint(raw string, listenPort int) string {
 	return fmt.Sprintf("%s:%d", s, listenPort)
 }
 
-// AllocatePeerRange allocates the next available /128 IP or child subnet from parentCIDR
+// randomBigIntInRange returns a cryptographically random integer in [minVal, maxExclusive).
+func randomBigIntInRange(minVal, maxExclusive *big.Int) (*big.Int, error) {
+	span := new(big.Int).Sub(maxExclusive, minVal)
+	if span.Sign() <= 0 {
+		return nil, errors.New("empty allocation range")
+	}
+	r, err := rand.Int(rand.Reader, span)
+	if err != nil {
+		return nil, err
+	}
+	return r.Add(r, minVal), nil
+}
+
+// AllocatePeerRange allocates a random available /128 IP or child subnet from parentCIDR
 // without colliding with gateways, host primary IPs, managed IPs, or existing WG peers.
 func AllocatePeerRange(parentCIDR string, prefixLen int, excludeIPs []string, existingPeers []model.WGPeer) (assignedCIDR, clientIP string, err error) {
 	parent, err := netip.ParsePrefix(strings.TrimSpace(parentCIDR))
@@ -708,45 +800,102 @@ func AllocatePeerRange(parentCIDR string, prefixLen int, excludeIPs []string, ex
 	if prefixLen == 128 {
 		hostBits := 128 - parent.Bits()
 		maxHosts := new(big.Int).Lsh(big.NewInt(1), uint(hostBits))
-		startOff := big.NewInt(0x1000)
-		if startOff.Cmp(maxHosts) >= 0 {
-			startOff = big.NewInt(2)
+		minOff := big.NewInt(0x1000)
+		if minOff.Cmp(maxHosts) >= 0 {
+			minOff = big.NewInt(2)
 		}
-		for step := int64(0); step < 65536; step++ {
-			off := new(big.Int).Add(startOff, big.NewInt(step))
-			if off.Cmp(maxHosts) >= 0 {
-				break
-			}
+		span := new(big.Int).Sub(maxHosts, minOff)
+		if span.Sign() <= 0 {
+			return "", "", errors.New("父网段内无可用 /128 地址")
+		}
+		tryHost := func(off *big.Int) (string, string, bool) {
 			ip := bigIntToIPv6(new(big.Int).Add(baseInt, off))
 			if !parent.Contains(ip) {
-				break
+				return "", "", false
 			}
 			cand := netip.PrefixFrom(ip, 128)
-			if !overlapsOccupied(cand) {
-				return cand.String(), ip.String(), nil
+			if overlapsOccupied(cand) {
+				return "", "", false
+			}
+			return cand.String(), ip.String(), true
+		}
+		for attempt := 0; attempt < 256; attempt++ {
+			off, rErr := randomBigIntInRange(minOff, maxHosts)
+			if rErr != nil {
+				break
+			}
+			if cidr, ipStr, ok := tryHost(off); ok {
+				return cidr, ipStr, nil
+			}
+		}
+		// Fallback wrap-around scan from a random offset for small/crowded prefixes.
+		startRel, rErr := rand.Int(rand.Reader, span)
+		if rErr != nil {
+			startRel = big.NewInt(0)
+		}
+		for step := int64(0); step < 65536; step++ {
+			stepBig := big.NewInt(step)
+			if stepBig.Cmp(span) >= 0 {
+				break
+			}
+			rel := new(big.Int).Add(startRel, stepBig)
+			rel.Mod(rel, span)
+			off := new(big.Int).Add(minOff, rel)
+			if cidr, ipStr, ok := tryHost(off); ok {
+				return cidr, ipStr, nil
 			}
 		}
 		return "", "", errors.New("父网段内无可用 /128 地址")
 	}
 
 	subBits := prefixLen - parent.Bits()
-	if subBits > 30 {
-		subBits = 30
+	maxSubs := new(big.Int).Lsh(big.NewInt(1), uint(subBits))
+	minIdx := big.NewInt(1) // Skip subnet 0 (where gateway / host primary IPs live)
+	span := new(big.Int).Sub(maxSubs, minIdx)
+	if span.Sign() <= 0 {
+		return "", "", fmt.Errorf("父网段 %s 内无可用 /%d 子网", parent.String(), prefixLen)
 	}
-	maxSubs := int64(1) << uint(subBits)
 	shift := uint(128 - prefixLen)
 	stepSize := new(big.Int).Lsh(big.NewInt(1), shift)
 
-	for idx := int64(1); idx < maxSubs && idx < 65536; idx++ {
-		subBase := new(big.Int).Add(baseInt, new(big.Int).Mul(stepSize, big.NewInt(idx)))
+	trySub := func(idx *big.Int) (string, string, bool) {
+		subBase := new(big.Int).Add(baseInt, new(big.Int).Mul(stepSize, idx))
 		subAddr := bigIntToIPv6(subBase)
-		cand := netip.PrefixFrom(subAddr, prefixLen).Masked()
 		if !parent.Contains(subAddr) {
+			return "", "", false
+		}
+		cand := netip.PrefixFrom(subAddr, prefixLen).Masked()
+		if overlapsOccupied(cand) {
+			return "", "", false
+		}
+		cIP := bigIntToIPv6(new(big.Int).Add(subBase, big.NewInt(1)))
+		return cand.String(), cIP.String(), true
+	}
+
+	for attempt := 0; attempt < 256; attempt++ {
+		idx, rErr := randomBigIntInRange(minIdx, maxSubs)
+		if rErr != nil {
 			break
 		}
-		if !overlapsOccupied(cand) {
-			cIP := bigIntToIPv6(new(big.Int).Add(subBase, big.NewInt(1)))
-			return cand.String(), cIP.String(), nil
+		if cidr, cIP, ok := trySub(idx); ok {
+			return cidr, cIP, nil
+		}
+	}
+	// Fallback wrap-around scan from a random offset for small/crowded subnet spaces.
+	startRel, rErr := rand.Int(rand.Reader, span)
+	if rErr != nil {
+		startRel = big.NewInt(0)
+	}
+	for step := int64(0); step < 65536; step++ {
+		stepBig := big.NewInt(step)
+		if stepBig.Cmp(span) >= 0 {
+			break
+		}
+		rel := new(big.Int).Add(startRel, stepBig)
+		rel.Mod(rel, span)
+		idx := new(big.Int).Add(minIdx, rel)
+		if cidr, cIP, ok := trySub(idx); ok {
+			return cidr, cIP, nil
 		}
 	}
 	return "", "", fmt.Errorf("父网段 %s 内无可用 /%d 子网", parent.String(), prefixLen)
@@ -1081,7 +1230,7 @@ echo "=================================================="
 //   2) Forward IPv6 (peer -> server [primary IPv6]:port, with outer /128 route pin)
 //   3) Reverse IPv4 (server outbound NAT IPv4 -> peer public IPv4:peerPort)
 // If all candidates fail, outputs a step-by-step diagnostic report explaining the exact cause.
-func BuildEnrollBootstrapScript(panelBaseURL, authToken, peerName string, priority model.WGPriorityMode, prefixLen int, connectMode model.WGConnectMode, peerPort int, fixedPrivKey string) string {
+func BuildEnrollBootstrapScript(panelBaseURL, authToken, peerName string, priority model.WGPriorityMode, prefixLen int, connectMode model.WGConnectMode, peerPort int, trafficLimitGB float64, fixedPrivKey string) string {
 	base := strings.TrimRight(strings.TrimSpace(panelBaseURL), "/")
 	if priority == "" {
 		priority = model.WGPriorityAuto
@@ -1094,6 +1243,10 @@ func BuildEnrollBootstrapScript(panelBaseURL, authToken, peerName string, priori
 	}
 	if peerPort <= 0 || peerPort > 65535 {
 		peerPort = 51820
+	}
+	trafficLimitStr := "0"
+	if trafficLimitGB > 0 && !math.IsNaN(trafficLimitGB) && !math.IsInf(trafficLimitGB, 0) {
+		trafficLimitStr = strconv.FormatFloat(trafficLimitGB, 'f', -1, 64)
 	}
 	localUninstall := BuildClientUninstallScript(base, authToken)
 	return fmt.Sprintf(`#!/usr/bin/env bash
@@ -1111,6 +1264,7 @@ REQ_PRIORITY=%q
 REQ_PREFIX=%d
 REQ_MODE=%q
 PEER_PORT=%d
+REQ_TRAFFIC_LIMIT_GB=%s
 FIXED_PRIV_KEY=%q
 WG_IFACE="wg-v6"
 CONF_FILE="/etc/wireguard/${WG_IFACE}.conf"
@@ -1183,8 +1337,8 @@ if has_native_ipv6; then HAS_NATIVE_V6=1; fi
 MY_PUB_V4="$(detect_public_ipv4)"
 
 echo "[3/4] 向面板控制面 (${PANEL_URL}) 申请 IPv6 与协商参数..."
-PAYLOAD="$(printf '{"token":"%%s","name":"%%s","public_key":"%%s","priority":"%%s","prefix_len":%%d,"connect_mode":"%%s","peer_port":%%d,"format":"negotiate"}' \
-  "${AUTH_TOKEN}" "${REQ_NAME}" "${PUB_KEY}" "${REQ_PRIORITY}" "${REQ_PREFIX}" "${REQ_MODE}" "${PEER_PORT}")"
+PAYLOAD="$(printf '{"token":"%%s","name":"%%s","public_key":"%%s","priority":"%%s","prefix_len":%%d,"connect_mode":"%%s","peer_port":%%d,"traffic_limit_gb":%%s,"format":"negotiate"}' \
+  "${AUTH_TOKEN}" "${REQ_NAME}" "${PUB_KEY}" "${REQ_PRIORITY}" "${REQ_PREFIX}" "${REQ_MODE}" "${PEER_PORT}" "${REQ_TRAFFIC_LIMIT_GB}")"
 
 RESP_FILE="$(mktemp)"
 trap 'rm -f "${RESP_FILE}"' EXIT
@@ -1412,7 +1566,7 @@ echo " 优先模式: ${PRIO_DESC}"
 echo " 查看状态: wg show ${WG_IFACE}"
 echo " 一键卸载: sudo wg-v6-uninstall"
 echo "=================================================="
-`, base, authToken, peerName, string(priority), prefixLen, string(connectMode), peerPort, fixedPrivKey, localUninstall)
+`, base, authToken, peerName, string(priority), prefixLen, string(connectMode), peerPort, trafficLimitStr, fixedPrivKey, localUninstall)
 }
 
 func parseWGDump(dump string, now time.Time) map[string]PeerLiveStats {

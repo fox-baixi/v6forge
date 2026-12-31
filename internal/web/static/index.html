@@ -327,7 +327,7 @@
           <form id="settings-form" class="form-grid">
             <div class="field">
               <label>全端口转发保护端口</label>
-              <input id="set-protected-ports" type="text" placeholder="防失联排除端口，如 22,8090" />
+              <input id="set-protected-ports" type="text" placeholder="仅对主 IP 生效，如 22,8090" />
             </div>
             <div class="field">
               <label>Realm 二进制路径</label>
@@ -437,7 +437,11 @@
           <label>对端监听 UDP 端口</label>
           <input id="wg-peer-port" type="number" min="1" max="65535" value="51820" />
         </div>
-        <div class="field full">
+        <div class="field">
+          <label>流量限制 (GB)</label>
+          <input id="wg-peer-traffic-limit" type="number" min="0" step="any" placeholder="留空不限制" />
+        </div>
+        <div class="field">
           <label>备注</label>
           <input id="wg-peer-remark" type="text" placeholder="例如 东京 IPv4 机器" />
         </div>
@@ -505,9 +509,13 @@
               <option value="reverse">反向</option>
             </select>
           </div>
-          <div class="field full">
+          <div class="field">
             <label>对端 UDP 端口</label>
             <input id="wg-ad-opt-port" type="number" min="1" max="65535" placeholder="51820" />
+          </div>
+          <div class="field">
+            <label>流量限制 (GB)</label>
+            <input id="wg-ad-opt-traffic" type="number" min="0" step="any" placeholder="留空用默认" />
           </div>
         </div>
 
@@ -517,7 +525,6 @@
         </div>
         <div style="display:flex;gap:8px;margin-top:10px">
           <button type="button" id="btn-copy-ad-cmd" class="btn btn-primary" style="flex:1">复制接入指令</button>
-          <button type="button" id="btn-copy-ad-uninstall" class="btn btn-danger">复制一键卸载</button>
         </div>
       </div>
     </div>
@@ -595,9 +602,13 @@
                 <option value="inbound_only">严格仅入站</option>
               </select>
             </div>
-            <div class="field full">
+            <div class="field">
               <label>最大节点上限</label>
               <input id="wg-enroll-max" type="number" min="1" max="1000" value="50" />
+            </div>
+            <div class="field">
+              <label>默认流量限制 (GB)</label>
+              <input id="wg-enroll-traffic-limit" type="number" min="0" step="any" placeholder="留空不限制" />
             </div>
           </div>
         </div>
@@ -641,16 +652,23 @@
           <label>对端 UDP 端口</label>
           <input id="wg-edit-port" type="number" min="1" max="65535" value="51820" />
         </div>
-        <div class="field full">
+        <div class="field">
           <label>对端公网入口</label>
           <input id="wg-edit-endpoint" type="text" placeholder="反向模式填 IPv4:端口，正向或自动留空" />
+        </div>
+        <div class="field">
+          <label>流量限制 (GB)</label>
+          <input id="wg-edit-traffic-limit" type="number" min="0" step="any" placeholder="留空不限制" />
         </div>
         <div class="field full">
           <label>备注</label>
           <input id="wg-edit-remark" type="text" placeholder="可选" />
         </div>
-        <div class="field checkbox-field full">
+        <div class="field checkbox-field">
           <label><input id="wg-edit-enabled" type="checkbox" checked /> 启用该节点</label>
+        </div>
+        <div class="field checkbox-field">
+          <label><input id="wg-edit-reset-traffic" type="checkbox" /> 重置已用流量</label>
         </div>
         <div class="field full modal-actions">
           <button type="button" id="btn-wg-edit-cancel" class="btn btn-ghost">取消</button>
@@ -682,23 +700,12 @@
         <pre id="wg-modal-conf" class="code-box" style="max-height:210px"></pre>
       </div>
 
-      <div style="margin-bottom:12px">
+      <div style="margin-bottom:14px">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
           <label style="font-size:12px;color:var(--muted)">方式三：离线完整安装脚本</label>
           <button type="button" id="btn-wg-copy-script" class="btn btn-secondary btn-sm">复制脚本</button>
         </div>
         <pre id="wg-modal-script" class="code-box" style="max-height:130px"></pre>
-      </div>
-
-      <div style="margin-bottom:14px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-          <label style="font-size:12px;color:#fca5a5">对端一键卸载 · 已装节点直接运行 <code>sudo wg-v6-uninstall</code></label>
-          <div style="display:flex;gap:6px">
-            <button type="button" id="btn-wg-copy-uninstall" class="btn btn-danger btn-sm">复制在线卸载</button>
-            <button type="button" id="btn-wg-copy-offline-uninstall" class="btn btn-ghost btn-sm">复制离线卸载</button>
-          </div>
-        </div>
-        <pre id="wg-modal-uninstall" class="code-box" style="max-height:80px"></pre>
       </div>
 
       <div class="modal-actions">

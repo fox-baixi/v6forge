@@ -157,7 +157,8 @@ func (m *Manager) ApplyAll() error {
 		nftSettings.ProtectedPorts = append(append([]int(nil), snap.Settings.ProtectedPorts...), snap.WireGuard.ListenPort)
 	}
 
-	resolvedMap, nftErr := m.nft.Apply(nftSettings, nftRules)
+	primaryIPs := m.hostPrimaryIPs(snap)
+	resolvedMap, nftErr := m.nft.Apply(nftSettings, nftRules, primaryIPs...)
 	if nftErr != nil {
 		errs = append(errs, "nftables: "+nftErr.Error())
 	} else {
@@ -171,6 +172,71 @@ func (m *Manager) ApplyAll() error {
 		return errors.New(strings.Join(errs, " | "))
 	}
 	return nil
+}
+
+// hostPrimaryIPs returns the host's primary IPv4/IPv6 addresses (excluding panel-extracted
+// BindModeAddr sub-IPs and WireGuard virtual interfaces) so global protected ports only
+// shield the host's primary IPs and wildcard listeners.
+func (m *Manager) hostPrimaryIPs(snap model.AppState) []string {
+	panelAddrBound := make(map[string]struct{})
+	seen := make(map[string]struct{})
+	out := make([]string, 0)
+
+	for _, ip := range snap.ManagedIPs {
+		a, err := netip.ParseAddr(strings.TrimSpace(ip.Address))
+		if err != nil {
+			continue
+		}
+		canon := a.Unmap().String()
+		if ip.BindMode == model.BindModeAddr {
+			panelAddrBound[canon] = struct{}{}
+		} else if ip.BindMode == model.BindModeExisting {
+			if _, dup := seen[canon]; !dup {
+				seen[canon] = struct{}{}
+				out = append(out, canon)
+			}
+		}
+	}
+
+	if m.netMgr == nil {
+		return out
+	}
+	ifaces, err := m.netMgr.ScanSystemInterfaces()
+	if err != nil {
+		return out
+	}
+	wgIface := strings.TrimSpace(snap.WireGuard.Interface)
+	if wgIface == "" {
+		wgIface = "wg-v6"
+	}
+	addPrimary := func(cidr string) {
+		raw := strings.Split(strings.TrimSpace(cidr), "/")[0]
+		a, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			return
+		}
+		canon := a.Unmap().String()
+		if _, isSub := panelAddrBound[canon]; isSub {
+			return
+		}
+		if _, dup := seen[canon]; dup {
+			return
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	for _, iface := range ifaces {
+		if iface.Name == "lo" || iface.Name == wgIface {
+			continue
+		}
+		for _, cidr := range iface.IPv4Addrs {
+			addPrimary(cidr)
+		}
+		for _, cidr := range iface.IPv6Addrs {
+			addPrimary(cidr)
+		}
+	}
+	return out
 }
 
 // SyncDDNS re-resolves domain targets used by nftables rules and reloads if any IP changed.

@@ -41,35 +41,85 @@ func TestKeyPairGenerationAndValidation(t *testing.T) {
 
 func TestAllocatePeerRangeAvoidsConflicts(t *testing.T) {
 	parent := "2401:b60:e0da:3e::/64"
+	parentPref := netip.MustParsePrefix(parent)
 	exclude := []string{"2401:b60:e0da:3e::1", "2401:b60:e0da:3e::2", "2401:b60:e0da:3e::1000"}
 	existing := []model.WGPeer{
 		{AssignedCIDR: "2401:b60:e0da:3e::1001/128"},
+	}
+	occupied := []netip.Prefix{
+		netip.MustParsePrefix("2401:b60:e0da:3e::1/128"),
+		netip.MustParsePrefix("2401:b60:e0da:3e::2/128"),
+		netip.MustParsePrefix("2401:b60:e0da:3e::1000/128"),
+		netip.MustParsePrefix("2401:b60:e0da:3e::1001/128"),
+	}
+	checkFree := func(label, cidrStr, clientIPStr string, wantBits int) netip.Prefix {
+		t.Helper()
+		pref, err := netip.ParsePrefix(cidrStr)
+		if err != nil {
+			t.Fatalf("%s invalid cidr %q: %v", label, cidrStr, err)
+		}
+		if pref.Bits() != wantBits || !parentPref.Contains(pref.Addr()) {
+			t.Fatalf("%s unexpected prefix: %s (want /%d inside %s)", label, cidrStr, wantBits, parent)
+		}
+		ip, err := netip.ParseAddr(clientIPStr)
+		if err != nil || !pref.Contains(ip) {
+			t.Fatalf("%s clientIP %q not inside %s", label, clientIPStr, cidrStr)
+		}
+		for _, occ := range occupied {
+			if pref.Overlaps(occ) {
+				t.Fatalf("%s prefix %s overlaps occupied %s", label, cidrStr, occ)
+			}
+		}
+		return pref
 	}
 
 	cidr, clientIP, err := AllocatePeerRange(parent, 128, exclude, existing)
 	if err != nil {
 		t.Fatalf("AllocatePeerRange /128 failed: %v", err)
 	}
-	if cidr != "2401:b60:e0da:3e::1002/128" || clientIP != "2401:b60:e0da:3e::1002" {
-		t.Fatalf("unexpected /128 allocation: cidr=%s clientIP=%s", cidr, clientIP)
+	checkFree("/128", cidr, clientIP, 128)
+	if cidr != clientIP+"/128" {
+		t.Fatalf("unexpected /128 pair: cidr=%s clientIP=%s", cidr, clientIP)
 	}
 
-	// Subnet allocation (/96) should skip subnet 0 (where ::1 / ::2 live) and allocate subnet 1
+	// Subnet allocation (/96) should skip subnet 0 and allocate a random /96 subnet with ::1 client IP
 	subCIDR, subClientIP, err := AllocatePeerRange(parent, 96, exclude, existing)
 	if err != nil {
 		t.Fatalf("AllocatePeerRange /96 failed: %v", err)
 	}
-	if subCIDR != "2401:b60:e0da:3e:0:1::/96" || subClientIP != "2401:b60:e0da:3e:0:1:0:1" {
-		t.Fatalf("unexpected /96 allocation: cidr=%s clientIP=%s", subCIDR, subClientIP)
+	sub96 := checkFree("/96", subCIDR, subClientIP, 96)
+	if sub96.Overlaps(netip.MustParsePrefix("2401:b60:e0da:3e:0:0::/96")) {
+		t.Fatalf("/96 should skip subnet 0, got %s", subCIDR)
 	}
 
-	// Subnet allocation (/80) should skip subnet 0 and allocate subnet 1
-	sub80CIDR, sub80ClientIP, err := AllocatePeerRange(parent, 80, exclude, existing)
-	if err != nil {
-		t.Fatalf("AllocatePeerRange /80 failed: %v", err)
+	// Subnet allocation (/80) should skip subnet 0 and allocate random 2401:b60:e0da:3e:<x>::/80 -> ...:<x>::1
+	seen80 := make(map[string]struct{})
+	peers := append([]model.WGPeer(nil), existing...)
+	for i := 0; i < 5; i++ {
+		sub80CIDR, sub80ClientIP, err := AllocatePeerRange(parent, 80, exclude, peers)
+		if err != nil {
+			t.Fatalf("AllocatePeerRange /80 #%d failed: %v", i, err)
+		}
+		p80 := checkFree("/80", sub80CIDR, sub80ClientIP, 80)
+		if p80.Overlaps(netip.MustParsePrefix("2401:b60:e0da:3e:0::/80")) {
+			t.Fatalf("/80 should skip subnet 0, got %s", sub80CIDR)
+		}
+		if !strings.HasSuffix(sub80ClientIP, "::1") {
+			t.Fatalf("/80 clientIP should end with ::1, got %s (cidr=%s)", sub80ClientIP, sub80CIDR)
+		}
+		if _, dup := seen80[sub80CIDR]; dup {
+			t.Fatalf("duplicate /80 allocation: %s", sub80CIDR)
+		}
+		seen80[sub80CIDR] = struct{}{}
+		peers = append(peers, model.WGPeer{AssignedCIDR: sub80CIDR})
 	}
-	if sub80CIDR != "2401:b60:e0da:3e:1::/80" || sub80ClientIP != "2401:b60:e0da:3e:1::1" {
-		t.Fatalf("unexpected /80 allocation: cidr=%s clientIP=%s", sub80CIDR, sub80ClientIP)
+	// Verify allocations are not fixed sequential 1, 2, 3, 4, 5
+	if _, has1 := seen80["2401:b60:e0da:3e:1::/80"]; has1 {
+		if _, has2 := seen80["2401:b60:e0da:3e:2::/80"]; has2 {
+			if _, has3 := seen80["2401:b60:e0da:3e:3::/80"]; has3 {
+				t.Fatalf("expected random /80 subnets, got sequential 1..3: %v", seen80)
+			}
+		}
 	}
 }
 
@@ -381,8 +431,8 @@ func TestReverseModeAndIPv6OuterPinningAndScripts(t *testing.T) {
 		t.Fatalf("BuildPeerInstallScript missing wg-v6-uninstall helper")
 	}
 
-	negotiateScript := BuildEnrollBootstrapScript("https://panel.example.com", "secret-tok", "tokyo-node", model.WGPriorityDeprecated, 128, model.WGConnectAuto, 51820, "")
-	for _, want := range []string{"/api/wg/enroll", "/api/wg/enroll/confirm", "/api/wg/enroll/reverse", "/usr/local/bin/wg-v6-uninstall", "sudo wg-v6-uninstall", "forward_ipv4", "forward_ipv6", "reverse_ipv4"} {
+	negotiateScript := BuildEnrollBootstrapScript("https://panel.example.com", "secret-tok", "tokyo-node", model.WGPriorityDeprecated, 128, model.WGConnectAuto, 51820, 25.5, "")
+	for _, want := range []string{"/api/wg/enroll", "/api/wg/enroll/confirm", "/api/wg/enroll/reverse", "/usr/local/bin/wg-v6-uninstall", "sudo wg-v6-uninstall", "forward_ipv4", "forward_ipv6", "reverse_ipv4", "REQ_TRAFFIC_LIMIT_GB=25.5", `"traffic_limit_gb":`} {
 		if !strings.Contains(negotiateScript, want) {
 			t.Fatalf("BuildEnrollBootstrapScript missing %q", want)
 		}
@@ -403,4 +453,95 @@ func TestReverseModeAndIPv6OuterPinningAndScripts(t *testing.T) {
 		}
 	}
 }
+
+func TestTrafficQuotaAccumulationAndAutoDisable(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "state.json"), 8090, "admin", "Pass12345!")
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	mgr := NewManager(st, netmgr.NewManager(), t.TempDir())
+
+	_, pubLimited, _ := GenerateKeyPair()
+	_, pubUnlimited, _ := GenerateKeyPair()
+	now := time.Now().UTC()
+
+	limitBytes, err := GBToBytes(1) // 1 GiB
+	if err != nil || limitBytes != 1024*1024*1024 {
+		t.Fatalf("GBToBytes(1) = %d, %v", limitBytes, err)
+	}
+	if z, err := GBToBytes(0); err != nil || z != 0 {
+		t.Fatalf("GBToBytes(0) = %d, %v", z, err)
+	}
+
+	_, err = st.UpdateWGConfig(func(c *model.WGConfig) error {
+		c.Enabled = false
+		c.StaleDays = 3
+		c.Peers = []model.WGPeer{
+			{
+				ID:                "peer-limited",
+				Name:              "limited-node",
+				Enabled:           true,
+				Status:            "active",
+				AssignedCIDR:      "2401:b60:e0da:3e:a1::/80",
+				ClientIP:          "2401:b60:e0da:3e:a1::1",
+				PublicKey:         pubLimited,
+				TrafficLimitBytes: limitBytes,
+				CreatedAt:         now,
+				LastHandshakeAt:   now,
+			},
+			{
+				ID:                "peer-unlimited",
+				Name:              "unlimited-node",
+				Enabled:           true,
+				Status:            "active",
+				AssignedCIDR:      "2401:b60:e0da:3e:b2::/80",
+				ClientIP:          "2401:b60:e0da:3e:b2::1",
+				PublicKey:         pubUnlimited,
+				TrafficLimitBytes: 0, // unlimited
+				CreatedAt:         now,
+				LastHandshakeAt:   now,
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateWGConfig failed: %v", err)
+	}
+
+	// Step 1: 400 MiB RX + 200 MiB TX = 600 MiB (< 1 GiB) -> stays active, persisted
+	revoked := mgr.syncLivenessWithLive(now, map[string]PeerLiveStats{
+		pubLimited:   {LatestHandshake: now.Unix(), RxBytes: 400 << 20, TxBytes: 200 << 20, Online: true},
+		pubUnlimited: {LatestHandshake: now.Unix(), RxBytes: 2 << 30, TxBytes: 1 << 30, Online: true},
+	})
+	if revoked != 0 {
+		t.Fatalf("expected 0 revoked before hitting quota, got %d", revoked)
+	}
+	peers := st.WGConfig().Peers
+	if peers[0].Status != "active" || !peers[0].Enabled {
+		t.Fatalf("limited peer should still be active at 600 MiB, got status=%s enabled=%v", peers[0].Status, peers[0].Enabled)
+	}
+	if peers[0].TrafficUsedRx != 400<<20 || peers[0].TrafficUsedTx != 200<<20 {
+		t.Fatalf("unexpected persisted traffic: rx=%d tx=%d", peers[0].TrafficUsedRx, peers[0].TrafficUsedTx)
+	}
+
+	// Step 2: Simulate WireGuard interface restart (kernel counters reset) + another 500 MiB total -> 1100 MiB >= 1 GiB -> auto-disabled!
+	revoked = mgr.syncLivenessWithLive(now.Add(2*time.Minute), map[string]PeerLiveStats{
+		pubLimited:   {LatestHandshake: now.Unix(), RxBytes: 300 << 20, TxBytes: 200 << 20, Online: true},
+		pubUnlimited: {LatestHandshake: now.Unix(), RxBytes: 5 << 30, TxBytes: 5 << 30, Online: true},
+	})
+	if revoked != 1 {
+		t.Fatalf("expected 1 revoked after exceeding quota across counter reset, got %d", revoked)
+	}
+	peers = st.WGConfig().Peers
+	if peers[0].Status != "quota_exceeded" || peers[0].Enabled {
+		t.Fatalf("expected limited peer quota_exceeded & disabled, got status=%s enabled=%v", peers[0].Status, peers[0].Enabled)
+	}
+	if peers[0].TrafficUsedRx != 700<<20 || peers[0].TrafficUsedTx != 400<<20 {
+		t.Fatalf("expected cumulative 700MiB/400MiB across reset, got rx=%d tx=%d", peers[0].TrafficUsedRx, peers[0].TrafficUsedTx)
+	}
+	if peers[1].Status != "active" || !peers[1].Enabled {
+		t.Fatalf("unlimited peer must remain active regardless of high traffic, got status=%s enabled=%v", peers[1].Status, peers[1].Enabled)
+	}
+}
+
 

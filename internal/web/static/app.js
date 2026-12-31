@@ -195,7 +195,8 @@ async function loadDashboard() {
     const fmtIfaceAddr = (cidr) => {
       const ip = String(cidr).split("/")[0].trim();
       const tag = primaryMap.has(ip) ? ` <span class="badge badge-ok">主IP</span>` : "";
-      return `<span style="white-space:nowrap"><code>${esc(cidr)}</code>${tag}</span>`;
+      const natTag = natBadge(ip);
+      return `<span style="white-space:nowrap"><code>${esc(cidr)}</code>${tag}${natTag}</span>`;
     };
 
     if (state.interfaces.length === 0) {
@@ -224,6 +225,28 @@ async function loadDashboard() {
 }
 
 $("btn-refresh-status").addEventListener("click", loadDashboard);
+
+function isNATIPv4(raw) {
+  let ip = String(raw || "").split("/")[0].trim();
+  if (!ip.includes("[") && ip.indexOf(":") > 0 && ip.indexOf(":") === ip.lastIndexOf(":")) {
+    ip = ip.slice(0, ip.indexOf(":")).trim();
+  }
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = nums;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function natBadge(ip) {
+  return isNATIPv4(ip) ? ` <span class="badge badge-warn">NAT</span>` : "";
+}
 
 // IP Pool & /64 Splitter
 function populateInterfaceSelects() {
@@ -326,6 +349,7 @@ function buildIPPickerItems() {
       address: p.address,
       family: p.family,
       isPrimary: true,
+      isNAT: isNATIPv4(p.address),
       meta: p.interface || "",
     });
   });
@@ -337,6 +361,7 @@ function buildIPPickerItems() {
       address: ip.address,
       family: ip.family || (ip.address.includes(":") ? "ipv6" : "ipv4"),
       isPrimary: ip.bind_mode === "existing",
+      isNAT: isNATIPv4(ip.address),
       meta: ip.remark || ip.interface || "",
     });
   });
@@ -360,7 +385,8 @@ function setupComboPicker(inputId, menuId, onSelect) {
           it.address.toLowerCase().includes(q) ||
           it.meta.toLowerCase().includes(q) ||
           it.family.toLowerCase().includes(q) ||
-          (it.isPrimary && "主ip".includes(q))
+          (it.isPrimary && "主ip".includes(q)) ||
+          (it.isNAT && "nat".includes(q))
         );
 
     if (filtered.length === 0) {
@@ -371,6 +397,7 @@ function setupComboPicker(inputId, menuId, onSelect) {
           <span class="combo-val">${esc(it.address)}</span>
           <span class="combo-meta">
             ${it.isPrimary ? `<span class="badge badge-ok">主IP</span>` : ""}
+            ${it.isNAT ? `<span class="badge badge-warn">NAT</span>` : ""}
             <span class="badge ${it.family === "ipv6" ? "badge-purple" : "badge-blue"}">${esc(it.family.toUpperCase())}</span>
             ${it.meta ? `<span>${esc(it.meta)}</span>` : ""}
           </span>
@@ -420,7 +447,7 @@ function renderIPTables() {
             const isPrimary = ip.bind_mode === "existing" || primaryMap.has(ip.address);
             return `
             <tr>
-              <td><code>${esc(ip.address)}</code>${isPrimary ? ` <span class="badge badge-ok">主IP</span>` : ""}</td>
+              <td><code>${esc(ip.address)}</code>${isPrimary ? ` <span class="badge badge-ok">主IP</span>` : ""}${natBadge(ip.address)}</td>
               <td><span class="badge ${ip.family === "ipv6" ? "badge-purple" : "badge-blue"}">${esc(ip.family)}</span></td>
               <td>${ip.subnet ? `<code>${esc(ip.subnet)}</code>` : "-"}</td>
               <td>${esc(ip.interface || "-")}</td>
@@ -567,27 +594,26 @@ function getWGBaseURL() {
   return (cfg.panel_base_url || wg.panel_base_url || window.location.origin).replace(/\/+$/, "");
 }
 
-function buildAutoDiscoveryCommand(isUninstall = false) {
+function buildAutoDiscoveryCommand() {
   const wg = state.wg || {};
   const cfg = wg.config || {};
   if (!cfg.enroll_enabled || !cfg.enroll_secret) return "";
   const base = getWGBaseURL();
   const params = new URLSearchParams();
   params.set("token", cfg.enroll_secret);
-  if (isUninstall) {
-    return `curl -fsSL ${base}/u/${cfg.enroll_secret} | sudo bash`;
-  }
   if ($("wg-ad-show-opts") && $("wg-ad-show-opts").checked) {
     const name = $("wg-ad-opt-name").value.trim();
     const prefix = $("wg-ad-opt-prefix").value;
     const priority = $("wg-ad-opt-priority").value;
     const mode = $("wg-ad-opt-mode").value;
     const port = $("wg-ad-opt-port").value.trim();
+    const traffic = $("wg-ad-opt-traffic") ? $("wg-ad-opt-traffic").value.trim() : "";
     if (name) params.set("name", name);
     if (prefix) params.set("prefix", prefix);
     if (priority) params.set("priority", priority);
     if (mode) params.set("mode", mode);
     if (port) params.set("peer_port", port);
+    if (traffic && Number(traffic) > 0) params.set("traffic_limit_gb", traffic);
   }
   return `curl -fsSL "${base}/api/wg/enroll?${params.toString()}" | sudo bash`;
 }
@@ -598,7 +624,7 @@ function refreshAutoDiscoveryBox() {
   $("wg-ad-disabled-box").classList.toggle("hidden", enabled);
   $("wg-ad-enabled-box").classList.toggle("hidden", !enabled);
   if (enabled) {
-    $("wg-ad-cmd").value = buildAutoDiscoveryCommand(false);
+    $("wg-ad-cmd").value = buildAutoDiscoveryCommand();
   }
 }
 
@@ -623,6 +649,7 @@ function fillWGSettingsModal() {
   $("wg-enroll-prefix").value = String(cfg.enroll_default_prefix || 128);
   $("wg-enroll-priority").value = cfg.enroll_default_priority || "auto";
   $("wg-enroll-max").value = cfg.enroll_max_peers || 50;
+  $("wg-enroll-traffic-limit").value = cfg.enroll_default_traffic_limit_gb > 0 ? String(cfg.enroll_default_traffic_limit_gb) : "";
   $("wg-enroll-opts").classList.toggle("hidden", !cfg.enroll_enabled);
 }
 
@@ -696,13 +723,16 @@ function renderWGPanel() {
   const adBadge = cfg.enroll_enabled && cfg.enroll_secret
     ? `<span class="badge badge-purple">自动发现已开</span>`
     : `<span class="muted">自动发现未开</span>`;
+  const hints = wg.network_hints || {};
+  const natV4Badge = hints.is_nat_ipv4 ? `<span class="badge badge-warn">NAT</span>` : "";
 
   $("wg-status-badges").innerHTML = `
     ${probeBadge}
     ${toolBadge}
     ${runBadge}
     ${adBadge}
-    ${cfg.endpoint ? `<span class="muted">入口: <code>${esc(cfg.endpoint)}</code></span>` : `<span class="muted">入口: 自动协商</span>`}
+    ${natV4Badge}
+    ${cfg.endpoint ? `<span class="muted">入口: <code>${esc(cfg.endpoint)}</code>${natBadge(cfg.endpoint)}</span>` : `<span class="muted">入口: 自动协商</span>`}
     ${rt.last_error ? `<div class="alert-err" style="width:100%;margin-top:4px">${esc(rt.last_error)}</div>` : ""}
   `;
 
@@ -794,7 +824,9 @@ function renderWGPeersTable(peers, liveMap, staleDays, totalCount) {
         ${peers.map((p) => {
           const live = liveMap[p.public_key] || {};
           let statusBadge = `<span class="badge badge-warn">停用</span>`;
-          if (p.status === "expired") {
+          if (p.status === "quota_exceeded") {
+            statusBadge = `<span class="badge badge-err">已超流量</span>`;
+          } else if (p.status === "expired") {
             statusBadge = `<span class="badge badge-err">已废弃 (${staleDays}天)</span>`;
           } else if (p.enabled && p.status === "active") {
             statusBadge = live.online
@@ -804,9 +836,22 @@ function renderWGPeersTable(peers, liveMap, staleDays, totalCount) {
           const hsText = live.latest_handshake > 0
             ? fmtRelativeTime(live.latest_handshake)
             : (p.last_handshake_at ? fmtRelativeTime(p.last_handshake_at) : "从未握手");
-          const traffic = (live.rx_bytes || live.tx_bytes)
-            ? `↓${fmtBytes(live.rx_bytes)} / ↑${fmtBytes(live.tx_bytes)}`
-            : "-";
+          const lastRx = p.last_kernel_rx || 0;
+          const lastTx = p.last_kernel_tx || 0;
+          const liveRx = live.rx_bytes || 0;
+          const liveTx = live.tx_bytes || 0;
+          const counterReset = liveRx < lastRx || liveTx < lastTx;
+          const totalRx = (p.traffic_used_rx || 0) + (counterReset ? liveRx : (liveRx - lastRx));
+          const totalTx = (p.traffic_used_tx || 0) + (counterReset ? liveTx : (liveTx - lastTx));
+          const totalUsed = totalRx + totalTx;
+          const limitBytes = p.traffic_limit_bytes || 0;
+          let trafficHtml = `<div class="muted" style="font-size:11px">-</div>`;
+          if (limitBytes > 0) {
+            const over = totalUsed >= limitBytes || p.status === "quota_exceeded";
+            trafficHtml = `<div style="font-size:11px;color:${over ? "#fca5a5" : "var(--muted)"}">${esc(fmtBytes(totalUsed))} / ${esc(fmtBytes(limitBytes))}</div>`;
+          } else if (totalRx || totalTx) {
+            trafficHtml = `<div class="muted" style="font-size:11px">↓${esc(fmtBytes(totalRx))} / ↑${esc(fmtBytes(totalTx))}</div>`;
+          }
           const checked = wgSelectedIds.has(p.id);
           return `
             <tr>
@@ -833,16 +878,15 @@ function renderWGPeersTable(peers, liveMap, staleDays, totalCount) {
               <td>${wgPriorityBadge(p.priority)}</td>
               <td>
                 <div style="font-size:12.5px">${esc(hsText)}</div>
-                <div class="muted" style="font-size:11px">${esc(traffic)}</div>
+                ${trafficHtml}
               </td>
               <td>
                 <div class="muted" title="${esc(p.remark || "")}" style="max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px">${esc(p.remark || "-")}</div>
               </td>
               <td style="text-align:right;padding-right:14px">
                 <div class="km-row-actions">
-                  <button type="button" class="icon-btn icon-btn-primary" title="查看一键部署/卸载指令与配置" onclick="openWGPeerConfig('${esc(p.id)}')">📥</button>
+                  <button type="button" class="icon-btn icon-btn-primary" title="查看部署指令与配置" onclick="openWGPeerConfig('${esc(p.id)}')">📥</button>
                   <button type="button" class="icon-btn" title="直接复制一键部署命令" onclick="copyWGPeerDeploy('${esc(p.id)}')">📋</button>
-                  <button type="button" class="icon-btn" title="直接复制一键卸载命令" onclick="copyWGPeerUninstall('${esc(p.id)}')">🧹</button>
                   <button type="button" class="icon-btn" title="编辑节点" onclick="openWGEditModal('${esc(p.id)}')">✏️</button>
                   <button type="button" class="icon-btn" title="${p.enabled ? "停用节点" : "启用节点"}" onclick="toggleWGPeer('${esc(p.id)}', ${p.enabled ? "false" : "true"})">${p.enabled ? "⏸" : "▶"}</button>
                   <button type="button" class="icon-btn icon-btn-danger" title="删除节点" onclick="deleteWGPeer('${esc(p.id)}')">🗑</button>
@@ -896,23 +940,6 @@ window.copyWGPeerDeploy = (id) => {
   openWGPeerConfig(id);
 };
 
-window.copyWGPeerUninstall = (id) => {
-  const wg = state.wg || {};
-  const cfg = wg.config || {};
-  const peer = (cfg.peers || []).find((x) => x.id === id);
-  if (!peer) return;
-  const base = getWGBaseURL();
-  if (peer.download_token) {
-    copyText(`curl -fsSL ${base}/u/${peer.download_token} | sudo bash`, `节点「${peer.name}」一键卸载命令`);
-  } else if (cfg.enroll_enabled && cfg.enroll_secret) {
-    copyText(`curl -fsSL ${base}/u/${cfg.enroll_secret} | sudo bash`, `节点「${peer.name}」一键卸载命令`);
-  } else if (wg.offline_uninstall_cmd) {
-    copyText(wg.offline_uninstall_cmd, "离线卸载命令");
-  } else {
-    openWGPeerConfig(id);
-  }
-};
-
 window.openWGEditModal = (id) => {
   const peers = (state.wg && state.wg.config && state.wg.config.peers) || [];
   const p = peers.find((x) => x.id === id);
@@ -923,8 +950,10 @@ window.openWGEditModal = (id) => {
   $("wg-edit-connect-mode").value = p.connect_mode || "auto";
   $("wg-edit-port").value = p.peer_port || 51820;
   $("wg-edit-endpoint").value = p.peer_endpoint || "";
+  $("wg-edit-traffic-limit").value = p.traffic_limit_bytes > 0 ? String(Number((p.traffic_limit_bytes / (1024 * 1024 * 1024)).toFixed(3))) : "";
   $("wg-edit-remark").value = p.remark || "";
   $("wg-edit-enabled").checked = Boolean(p.enabled);
+  $("wg-edit-reset-traffic").checked = false;
   $("wg-edit-modal").classList.remove("hidden");
   $("wg-edit-name").focus();
 };
@@ -955,15 +984,12 @@ $("wg-ad-show-opts").addEventListener("change", () => {
   $("wg-ad-opts-panel").classList.toggle("hidden", !$("wg-ad-show-opts").checked);
   refreshAutoDiscoveryBox();
 });
-["wg-ad-opt-name", "wg-ad-opt-prefix", "wg-ad-opt-priority", "wg-ad-opt-mode", "wg-ad-opt-port"].forEach((id) => {
+["wg-ad-opt-name", "wg-ad-opt-prefix", "wg-ad-opt-priority", "wg-ad-opt-mode", "wg-ad-opt-port", "wg-ad-opt-traffic"].forEach((id) => {
   $(id).addEventListener("input", refreshAutoDiscoveryBox);
   $(id).addEventListener("change", refreshAutoDiscoveryBox);
 });
 $("btn-copy-ad-cmd").addEventListener("click", () => {
-  copyText(buildAutoDiscoveryCommand(false), "自动发现一键接入指令");
-});
-$("btn-copy-ad-uninstall").addEventListener("click", () => {
-  copyText(buildAutoDiscoveryCommand(true), "自动发现一键卸载指令");
+  copyText(buildAutoDiscoveryCommand(), "自动发现一键接入指令");
 });
 
 // Auto-Discovery Key controls inside Settings Modal
@@ -1075,6 +1101,7 @@ $("btn-wg-probe").addEventListener("click", async () => {
 async function saveWGConfig(rotateSecret = false, closeOnSuccess = true) {
   const enrollEnabled = $("wg-enroll-enabled").checked;
   const enabled = enrollEnabled ? true : $("wg-enabled").checked;
+  const enrollTrafficRaw = $("wg-enroll-traffic-limit").value.trim();
   const payload = {
     enabled,
     interface: $("wg-iface").value.trim() || "wg-v6",
@@ -1089,6 +1116,7 @@ async function saveWGConfig(rotateSecret = false, closeOnSuccess = true) {
     enroll_default_prefix: Number($("wg-enroll-prefix").value) || 128,
     enroll_default_priority: $("wg-enroll-priority").value || "auto",
     enroll_max_peers: Number($("wg-enroll-max").value) || 50,
+    enroll_default_traffic_limit_gb: enrollTrafficRaw === "" ? 0 : (Number(enrollTrafficRaw) || 0),
   };
   if (!rotateSecret) {
     const customSec = $("wg-enroll-secret").value.trim();
@@ -1132,6 +1160,7 @@ $("btn-wg-prune").addEventListener("click", async () => {
 $("wg-peer-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const connectMode = $("wg-peer-connect-mode").value || "auto";
+  const trafficRaw = $("wg-peer-traffic-limit").value.trim();
   try {
     const res = await api("POST", "/api/wg/peers", {
       name: $("wg-peer-name").value.trim(),
@@ -1140,6 +1169,7 @@ $("wg-peer-form").addEventListener("submit", async (e) => {
       connect_mode: connectMode,
       peer_endpoint: connectMode === "reverse" ? $("wg-peer-endpoint").value.trim() : "",
       peer_port: Number($("wg-peer-port").value) || 51820,
+      traffic_limit_gb: trafficRaw === "" ? 0 : (Number(trafficRaw) || 0),
       remark: $("wg-peer-remark").value.trim(),
     });
     $("wg-peer-form").reset();
@@ -1160,6 +1190,7 @@ $("wg-edit-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const id = $("wg-edit-id").value;
   if (!id) return;
+  const trafficRaw = $("wg-edit-traffic-limit").value.trim();
   try {
     const res = await api("PUT", `/api/wg/peers/${id}`, {
       name: $("wg-edit-name").value.trim(),
@@ -1167,6 +1198,8 @@ $("wg-edit-form").addEventListener("submit", async (e) => {
       connect_mode: $("wg-edit-connect-mode").value || "auto",
       peer_port: Number($("wg-edit-port").value) || 51820,
       peer_endpoint: $("wg-edit-endpoint").value.trim(),
+      traffic_limit_gb: trafficRaw === "" ? 0 : (Number(trafficRaw) || 0),
+      reset_traffic: $("wg-edit-reset-traffic").checked,
       remark: $("wg-edit-remark").value.trim(),
       enabled: $("wg-edit-enabled").checked,
     });
@@ -1179,13 +1212,13 @@ $("wg-edit-form").addEventListener("submit", async (e) => {
   }
 });
 
-let currentWGModalOfflineUninstall = "";
 window.openWGPeerConfig = async (id) => {
   try {
     const data = await api("GET", `/api/wg/peers/${id}/config`);
-    $("wg-modal-title").textContent = `节点「${data.peer_name}」IPv6 WireGuard 接入与卸载`;
+    $("wg-modal-title").textContent = `节点「${data.peer_name}」IPv6 WireGuard 接入配置`;
     const modeLabel = data.negotiated_via || data.connect_mode || "auto";
-    $("wg-modal-meta").textContent = `分配地址: ${data.assigned_cidr} | 优先度: ${data.priority} | 连接方式: ${modeLabel}${data.auto_enrolled ? " | 自动发现接入" : ""}`;
+    const limitLabel = data.traffic_limit_bytes > 0 ? ` | 流量限制: ${fmtBytes(data.traffic_limit_bytes)}` : "";
+    $("wg-modal-meta").textContent = `分配地址: ${data.assigned_cidr} | 优先度: ${data.priority} | 连接方式: ${modeLabel}${limitLabel}${data.auto_enrolled ? " | 自动发现接入" : ""}`;
     if (data.online_cmd) {
       $("wg-modal-online").textContent = data.online_cmd;
       $("wg-modal-online-wrap").classList.remove("hidden");
@@ -1194,8 +1227,6 @@ window.openWGPeerConfig = async (id) => {
     }
     $("wg-modal-conf").textContent = data.client_config || "";
     $("wg-modal-script").textContent = data.install_script || "";
-    $("wg-modal-uninstall").textContent = data.uninstall_cmd || data.offline_uninstall_cmd || "";
-    currentWGModalOfflineUninstall = data.offline_uninstall_cmd || "";
     $("wg-config-modal").classList.remove("hidden");
   } catch (err) {
     toast(err.message, true);
@@ -1205,8 +1236,6 @@ window.openWGPeerConfig = async (id) => {
 $("btn-wg-copy-online").addEventListener("click", () => copyText($("wg-modal-online").textContent, "在线安装/协商命令"));
 $("btn-wg-copy-conf").addEventListener("click", () => copyText($("wg-modal-conf").textContent, "wg-v6.conf 配置"));
 $("btn-wg-copy-script").addEventListener("click", () => copyText($("wg-modal-script").textContent, "离线安装脚本"));
-$("btn-wg-copy-uninstall").addEventListener("click", () => copyText($("wg-modal-uninstall").textContent, "在线一键卸载命令"));
-$("btn-wg-copy-offline-uninstall").addEventListener("click", () => copyText(currentWGModalOfflineUninstall || $("wg-modal-uninstall").textContent, "离线一键卸载命令"));
 $("btn-wg-modal-close").addEventListener("click", () => $("wg-config-modal").classList.add("hidden"));
 
 window.toggleWGPeer = async (id, enabled) => {
@@ -1261,16 +1290,18 @@ function getListenIPRisk(listenIP) {
   const primaryMap = getPrimaryIPMap();
   if (primaryMap.has(ip)) {
     const p = primaryMap.get(ip);
+    const natPart = isNATIPv4(p.address) ? " · NAT" : "";
     return {
       risky: true,
-      label: `${p.address}（主IP · ${(p.family || "").toUpperCase()}${p.interface ? " · " + p.interface : ""}）`,
+      label: `${p.address}（主IP${natPart} · ${(p.family || "").toUpperCase()}${p.interface ? " · " + p.interface : ""}）`,
     };
   }
   const existingItem = (state.ips || []).find((x) => x.address === ip && x.bind_mode === "existing");
   if (existingItem) {
+    const natPart = isNATIPv4(existingItem.address) ? " · NAT" : "";
     return {
       risky: true,
-      label: `${existingItem.address}（主IP · ${(existingItem.family || "").toUpperCase()}）`,
+      label: `${existingItem.address}（主IP${natPart} · ${(existingItem.family || "").toUpperCase()}）`,
     };
   }
   if (ip === "" || ip === "0.0.0.0" || ip === "::") {
@@ -1444,9 +1475,9 @@ function renderRulesTable() {
             <td>${r.enabled ? `<span class="badge badge-ok">启用</span>` : `<span class="badge badge-warn">停用</span>`}</td>
             <td><strong>${esc(r.name)}</strong><div class="muted" style="font-size:11px">${esc(r.protocol)}</div></td>
             <td><span class="badge ${r.resolved_engine === "nftables" ? "badge-purple" : "badge-blue"}">${esc(r.resolved_engine || r.engine)}</span></td>
-            <td><code>${esc(listenVal)}</code>${isPrimaryListen ? ` <span class="badge badge-ok">主IP</span>` : ""}</td>
+            <td><code>${esc(listenVal)}</code>${isPrimaryListen ? ` <span class="badge badge-ok">主IP</span>` : ""}${natBadge(listenVal)}</td>
             <td>${portLabel(r)}</td>
-            <td>${r.through_ip ? `<code>${esc(r.through_ip)}</code>` : `<span class="muted">默认</span>`}</td>
+            <td>${r.through_ip ? `<code>${esc(r.through_ip)}</code>${natBadge(r.through_ip)}` : `<span class="muted">默认</span>`}</td>
             <td>
               <code>${esc(r.remote_host)}</code>
               ${r.resolved_remote && r.resolved_remote !== r.remote_host ? `<div class="muted" style="font-size:11px">DDNS: ${esc(r.resolved_remote)}</div>` : ""}
