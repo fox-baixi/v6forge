@@ -544,4 +544,51 @@ func TestTrafficQuotaAccumulationAndAutoDisable(t *testing.T) {
 	}
 }
 
+func TestPackageManagerVersionParsers(t *testing.T) {
+	aptOut := `nftables:
+  Installed: 1.0.9-1build1
+  Candidate: 1.0.9-1ubuntu0.1
+  Version table:
+     1.0.9-1ubuntu0.1 500
+wireguard-tools:
+  Installed: (none)
+  Candidate: 1.0.20210914-1ubuntu4
+ndppd:
+  Installed: 0.2.5-6build1
+  Candidate: 0.2.5-6build1
+`
+	aptParsed := parseAptCachePolicy(aptOut)
+	if got := aptParsed["nftables"]; got.InstalledVersion != "1.0.9-1build1" || got.LatestVersion != "1.0.9-1ubuntu0.1" {
+		t.Fatalf("unexpected nftables apt status: %+v", got)
+	}
+	if got := aptParsed["wireguard-tools"]; got.InstalledVersion != "" || got.LatestVersion != "1.0.20210914-1ubuntu4" {
+		t.Fatalf("unexpected wg apt status: %+v", got)
+	}
+	if got := aptParsed["ndppd"]; got.InstalledVersion != "0.2.5-6build1" || got.LatestVersion != "0.2.5-6build1" {
+		t.Fatalf("unexpected ndppd apt status: %+v", got)
+	}
+
+	dnfOut := `nftables.x86_64                  1:1.0.9-3.el9                  baseos
+wireguard-tools.x86_64           1.0.20210914-2.el9             epel
+`
+	dnfParsed := parseDnfCheckUpdate(dnfOut, []string{"nftables", "wireguard-tools", "ndppd"})
+	if dnfParsed["nftables"] != "1:1.0.9-3.el9" || dnfParsed["wireguard-tools"] != "1.0.20210914-2.el9" || dnfParsed["ndppd"] != "" {
+		t.Fatalf("unexpected dnf check-update parse: %+v", dnfParsed)
+	}
+
+	apkInst := `nftables-1.0.9-r0 x86_64 {nftables} (GPL-2.0-only) [installed]
+wireguard-tools-1.0.20210914-r4 x86_64 {wireguard-tools} (GPL-2.0-only) [installed]
+`
+	apkUp := `nftables-1.1.1-r0 x86_64 {nftables} (GPL-2.0-only) [upgradable from: nftables-1.0.9-r0]
+`
+	inst := parseApkInstalled(apkInst, []string{"nftables", "wireguard-tools"})
+	if inst["nftables"] != "1.0.9-r0" || inst["wireguard-tools"] != "1.0.20210914-r4" {
+		t.Fatalf("unexpected apk installed parse: %+v", inst)
+	}
+	up := parseApkUpgradable(apkUp, []string{"nftables", "wireguard-tools"})
+	if up["nftables"] != "1.1.1-r0" || up["wireguard-tools"] != "" {
+		t.Fatalf("unexpected apk upgradable parse: %+v", up)
+	}
+}
+
 

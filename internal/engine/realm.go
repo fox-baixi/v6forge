@@ -265,6 +265,39 @@ func (r *RealmEngine) ReadLogs(maxLines int) string {
 	return strings.Join(lines, "\n")
 }
 
+// FetchLatestRealmVersion queries GitHub Releases for the latest zhboner/realm tag.
+func FetchLatestRealmVersion() (string, error) {
+	client := &http.Client{Timeout: 6 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/zhboner/realm/releases/latest", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "v6forge")
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("请求 GitHub Releases 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GitHub API 返回状态码 %d", resp.StatusCode)
+	}
+
+	var release struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+		return "", fmt.Errorf("解析 Release JSON 失败: %w", err)
+	}
+	tag := strings.TrimSpace(release.TagName)
+	if tag == "" {
+		return "", errors.New("GitHub Release 未返回版本号")
+	}
+	return tag, nil
+}
+
 // InstallRealmBinary downloads the latest official zhboner/realm Linux release and installs it.
 func InstallRealmBinary(destPath string) (string, error) {
 	if runtime.GOOS != "linux" {

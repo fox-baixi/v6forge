@@ -41,6 +41,7 @@ type Server struct {
 	limiter   *auth.LoginLimiter
 	wgLimiter *auth.LoginLimiter
 	captcha   *auth.CaptchaStore
+	swUpdates *softwareUpdateCache
 }
 
 func NewServer(st *store.Store, nm *netmgr.Manager, em *engine.Manager, wm *wg.Manager) *Server {
@@ -56,6 +57,7 @@ func NewServer(st *store.Store, nm *netmgr.Manager, em *engine.Manager, wm *wg.M
 		),
 		wgLimiter: auth.NewLoginLimiter(15, 10*time.Minute, 15*time.Minute),
 		captcha:   auth.NewCaptchaStore(),
+		swUpdates: newSoftwareUpdateCache(),
 	}
 }
 
@@ -102,7 +104,7 @@ func (s *Server) Handler() http.Handler {
 	sub, _ := fs.Sub(staticFS, "static")
 	fileSrv := http.FileServer(http.FS(sub))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && isUIRoute(r.URL.Path) {
 			raw, err := staticFS.ReadFile("static/index.html")
 			if err == nil {
 				ver := url.QueryEscape(AppVersion)
@@ -110,7 +112,9 @@ func (s *Server) Handler() http.Handler {
 				html = strings.ReplaceAll(html, `src="/app.js"`, `src="/app.js?v=`+ver+`"`)
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte(html))
+				if r.Method != http.MethodHead {
+					_, _ = w.Write([]byte(html))
+				}
 				return
 			}
 		}
@@ -118,6 +122,15 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	return securityHeaders(mux)
+}
+
+func isUIRoute(p string) bool {
+	switch strings.TrimSuffix(p, "/") {
+	case "", "/index.html", "/dashboard", "/rules", "/wg", "/configs", "/settings":
+		return true
+	default:
+		return false
+	}
 }
 
 func securityHeaders(next http.Handler) http.Handler {

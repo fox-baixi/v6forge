@@ -193,6 +193,261 @@ func UninstallPackages(pkgs ...string) error {
 	return errors.New("未找到受支持的包管理器 (apt-get/dnf/yum/apk)，请手动卸载")
 }
 
+// PackageStatus describes installed and candidate versions for a Linux system package.
+type PackageStatus struct {
+	InstalledVersion string
+	LatestVersion    string
+	UpdateAvailable  bool
+}
+
+// UpgradePackages upgrades one or more installed Linux system packages via the detected package manager.
+func UpgradePackages(pkgs ...string) error {
+	if runtime.GOOS != "linux" {
+		return errors.New("仅支持在 Linux 服务器上自动更新系统软件包")
+	}
+	if len(pkgs) == 0 {
+		return nil
+	}
+	if aptBin, ok := FindTool("apt-get"); ok {
+		aptEnv := []string{"DEBIAN_FRONTEND=noninteractive"}
+		if _, err := runCmdEnv(60*time.Second, aptEnv, aptBin, "update", "-qq"); err != nil {
+			return fmt.Errorf("apt-get update 失败: %w", err)
+		}
+		args := append([]string{"install", "-y", "-qq", "-o", "Dpkg::Options::=--force-confold"}, pkgs...)
+		if _, err := runCmdEnv(120*time.Second, aptEnv, aptBin, args...); err != nil {
+			return fmt.Errorf("更新 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if dnfBin, ok := FindTool("dnf"); ok {
+		args := append([]string{"upgrade", "-y", "-q"}, pkgs...)
+		if _, err := runCmd(120*time.Second, dnfBin, args...); err != nil {
+			return fmt.Errorf("dnf 更新 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if yumBin, ok := FindTool("yum"); ok {
+		args := append([]string{"update", "-y", "-q"}, pkgs...)
+		if _, err := runCmd(120*time.Second, yumBin, args...); err != nil {
+			return fmt.Errorf("yum 更新 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	if apkBin, ok := FindTool("apk"); ok {
+		args := append([]string{"upgrade", "--no-cache"}, pkgs...)
+		if _, err := runCmd(120*time.Second, apkBin, args...); err != nil {
+			return fmt.Errorf("apk 更新 %s 失败: %w", strings.Join(pkgs, " "), err)
+		}
+		return nil
+	}
+	return errors.New("未找到受支持的包管理器 (apt-get/dnf/yum/apk)，请手动更新")
+}
+
+// CheckPackagesStatus inspects installed and available versions for the given Linux system packages.
+// When refresh is true, it refreshes the local package index (best-effort) before querying.
+func CheckPackagesStatus(refresh bool, pkgs ...string) map[string]PackageStatus {
+	res := make(map[string]PackageStatus, len(pkgs))
+	if runtime.GOOS != "linux" || len(pkgs) == 0 {
+		return res
+	}
+	cEnv := []string{"LC_ALL=C", "LANG=C"}
+
+	if aptCacheBin, ok := FindTool("apt-cache"); ok {
+		if refresh {
+			if aptBin, ok := FindTool("apt-get"); ok {
+				_, _ = runCmdEnv(45*time.Second, append(cEnv, "DEBIAN_FRONTEND=noninteractive"), aptBin, "update", "-qq")
+			}
+		}
+		args := append([]string{"policy"}, pkgs...)
+		if out, err := runCmdEnv(10*time.Second, cEnv, aptCacheBin, args...); err == nil {
+			parsed := parseAptCachePolicy(out)
+			dpkgBin, hasDpkg := FindTool("dpkg")
+			for name, st := range parsed {
+				if st.InstalledVersion != "" && st.LatestVersion != "" && st.InstalledVersion != st.LatestVersion {
+					if hasDpkg {
+						_, cmpErr := runCmdEnv(3*time.Second, cEnv, dpkgBin, "--compare-versions", st.InstalledVersion, "lt", st.LatestVersion)
+						st.UpdateAvailable = cmpErr == nil
+					} else {
+						st.UpdateAvailable = true
+					}
+				}
+				res[name] = st
+			}
+		}
+		return res
+	}
+
+	if dnfBin, ok := FindTool("dnf"); ok {
+		return checkRPMStatus(dnfBin, refresh, pkgs, cEnv)
+	}
+	if yumBin, ok := FindTool("yum"); ok {
+		return checkRPMStatus(yumBin, refresh, pkgs, cEnv)
+	}
+
+	if apkBin, ok := FindTool("apk"); ok {
+		if refresh {
+			_, _ = runCmdEnv(30*time.Second, cEnv, apkBin, "update", "-q")
+		}
+		instArgs := append([]string{"list", "-I"}, pkgs...)
+		if out, err := runCmdEnv(10*time.Second, cEnv, apkBin, instArgs...); err == nil {
+			for k, v := range parseApkInstalled(out, pkgs) {
+				res[k] = PackageStatus{InstalledVersion: v, LatestVersion: v}
+			}
+		}
+		upArgs := append([]string{"list", "-u"}, pkgs...)
+		if out, err := runCmdEnv(10*time.Second, cEnv, apkBin, upArgs...); err == nil {
+			for k, v := range parseApkUpgradable(out, pkgs) {
+				st := res[k]
+				st.LatestVersion = v
+				if st.InstalledVersion != "" {
+					st.UpdateAvailable = true
+				}
+				res[k] = st
+			}
+		}
+		return res
+	}
+
+	return res
+}
+
+func checkRPMStatus(mgrBin string, refresh bool, pkgs []string, cEnv []string) map[string]PackageStatus {
+	res := make(map[string]PackageStatus, len(pkgs))
+	if rpmBin, ok := FindTool("rpm"); ok {
+		args := append([]string{"-q", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"}, pkgs...)
+		out, _ := runCmdEnv(8*time.Second, cEnv, rpmBin, args...)
+		for _, line := range strings.Split(out, "\n") {
+			parts := strings.Split(strings.TrimSpace(line), "\t")
+			if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
+				res[parts[0]] = PackageStatus{
+					InstalledVersion: parts[1],
+					LatestVersion:    parts[1],
+				}
+			}
+		}
+	}
+	args := []string{"check-update", "-q"}
+	if !refresh {
+		args = append(args, "-C")
+	}
+	args = append(args, pkgs...)
+	out, _ := runCmdEnv(30*time.Second, cEnv, mgrBin, args...)
+	for name, latest := range parseDnfCheckUpdate(out, pkgs) {
+		st := res[name]
+		st.LatestVersion = latest
+		if st.InstalledVersion != "" && latest != "" && latest != st.InstalledVersion {
+			st.UpdateAvailable = true
+		}
+		res[name] = st
+	}
+	return res
+}
+
+func parseAptCachePolicy(out string) map[string]PackageStatus {
+	res := make(map[string]PackageStatus)
+	curPkg := ""
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && strings.HasSuffix(line, ":") {
+			curPkg = strings.TrimSuffix(strings.TrimSpace(line), ":")
+			if _, ok := res[curPkg]; !ok {
+				res[curPkg] = PackageStatus{}
+			}
+			continue
+		}
+		if curPkg == "" {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Installed:") {
+			ver := strings.TrimSpace(strings.TrimPrefix(trimmed, "Installed:"))
+			if ver != "" && ver != "(none)" {
+				st := res[curPkg]
+				st.InstalledVersion = ver
+				res[curPkg] = st
+			}
+		} else if strings.HasPrefix(trimmed, "Candidate:") {
+			ver := strings.TrimSpace(strings.TrimPrefix(trimmed, "Candidate:"))
+			if ver != "" && ver != "(none)" {
+				st := res[curPkg]
+				st.LatestVersion = ver
+				res[curPkg] = st
+			}
+		}
+	}
+	return res
+}
+
+func parseDnfCheckUpdate(out string, pkgs []string) map[string]string {
+	want := make(map[string]struct{}, len(pkgs))
+	for _, p := range pkgs {
+		want[p] = struct{}{}
+	}
+	res := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		name := fields[0]
+		if idx := strings.LastIndex(name, "."); idx > 0 {
+			name = name[:idx]
+		}
+		if _, ok := want[name]; ok {
+			res[name] = fields[1]
+		}
+	}
+	return res
+}
+
+func parseApkInstalled(out string, pkgs []string) map[string]string {
+	res := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		tok := fields[0]
+		for _, p := range pkgs {
+			prefix := p + "-"
+			if strings.HasPrefix(tok, prefix) {
+				ver := strings.TrimPrefix(tok, prefix)
+				if ver != "" && ver[0] >= '0' && ver[0] <= '9' {
+					res[p] = ver
+				}
+			}
+		}
+	}
+	return res
+}
+
+func parseApkUpgradable(out string, pkgs []string) map[string]string {
+	res := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "[upgradable") {
+			continue
+		}
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		tok := fields[0]
+		for _, p := range pkgs {
+			prefix := p + "-"
+			if strings.HasPrefix(tok, prefix) {
+				ver := strings.TrimPrefix(tok, prefix)
+				if ver != "" && ver[0] >= '0' && ver[0] <= '9' {
+					res[p] = ver
+				}
+			}
+		}
+	}
+	return res
+}
+
 // ClearStaleToolError clears cached missing-tool errors after installing tools.
 func (m *Manager) ClearStaleToolError() {
 	m.mu.Lock()

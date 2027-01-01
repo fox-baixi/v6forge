@@ -89,22 +89,78 @@ function showApp() {
   $("login-view").classList.add("hidden");
   $("app-view").classList.remove("hidden");
   hideLoginCaptcha();
+  activateTab(getTabFromLocation(), { historyMode: "none", load: false });
 }
 
-// Navigation
+// Navigation & URL Routing
+const VALID_TABS = ["dashboard", "rules", "wg", "configs", "settings"];
+
+function getTabPath(tab) {
+  return tab === "dashboard" ? "/" : "/" + tab;
+}
+
+function getTabFromLocation() {
+  const pathSeg = window.location.pathname.replace(/^\/+|\/+$/g, "");
+  if (VALID_TABS.includes(pathSeg)) {
+    return pathSeg;
+  }
+  const hashSeg = window.location.hash.replace(/^#\/?|\/+$/g, "");
+  if (VALID_TABS.includes(hashSeg)) {
+    return hashSeg;
+  }
+  return "dashboard";
+}
+
+function loadTabData(tab) {
+  if (tab === "dashboard") return loadDashboard();
+  if (tab === "rules") return loadRulesAndIPs();
+  if (tab === "wg") return loadWGPage();
+  if (tab === "configs") return loadConfigs();
+  if (tab === "settings") return loadSettings();
+  return Promise.resolve();
+}
+
+function activateTab(tab, { historyMode = "push", load = true } = {}) {
+  const target = VALID_TABS.includes(tab) ? tab : "dashboard";
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === target);
+  });
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.classList.toggle("active", t.id === "tab-" + target);
+  });
+
+  if (historyMode === "push" || historyMode === "replace") {
+    const nextPath = getTabPath(target);
+    const curPath = window.location.pathname;
+    if (curPath !== nextPath || window.location.hash) {
+      if (historyMode === "push") {
+        window.history.pushState({ tab: target }, "", nextPath);
+      } else {
+        window.history.replaceState({ tab: target }, "", nextPath);
+      }
+    }
+  }
+
+  if (load) {
+    return loadTabData(target);
+  }
+  return Promise.resolve();
+}
+
 document.querySelectorAll(".nav-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    btn.classList.add("active");
-    const tab = btn.dataset.tab;
-    $("tab-" + tab).classList.add("active");
-    if (tab === "dashboard") loadDashboard();
-    if (tab === "rules") loadRulesAndIPs();
-    if (tab === "wg") loadWGPage();
-    if (tab === "configs") loadConfigs();
-    if (tab === "settings") loadSettings();
+    activateTab(btn.dataset.tab, { historyMode: "push", load: true });
   });
+});
+
+window.addEventListener("popstate", () => {
+  const isAuthed = !$("app-view").classList.contains("hidden");
+  activateTab(getTabFromLocation(), { historyMode: "none", load: isAuthed });
+});
+
+window.addEventListener("hashchange", () => {
+  const isAuthed = !$("app-view").classList.contains("hidden");
+  activateTab(getTabFromLocation(), { historyMode: "replace", load: isAuthed });
 });
 
 // Login / Logout
@@ -1590,13 +1646,43 @@ $("btn-refresh-configs").addEventListener("click", loadConfigs);
 
 // Settings & Software Management
 let softwareBusyId = "";
+let softwareChecking = false;
 
-async function loadSoftware() {
+async function loadSoftware(forceCheck = false) {
+  if (forceCheck && softwareChecking) return;
+  const checkBtn = $("btn-check-software");
+  if (forceCheck) {
+    softwareChecking = true;
+    if (checkBtn) {
+      checkBtn.disabled = true;
+      checkBtn.textContent = "检查中...";
+    }
+  }
   try {
-    const data = await api("GET", "/api/software");
-    renderSoftwareTable(data.items || []);
+    const data = await api("GET", forceCheck ? "/api/software?check=1" : "/api/software");
+    const items = data.items || [];
+    state.softwareItems = items;
+    renderSoftwareTable(items);
+    if (forceCheck) {
+      const updatable = items.filter((it) => it.installed && it.update_available).length;
+      if (updatable > 0) {
+        toast(`检查完成：发现 ${updatable} 项软件可更新`);
+      } else if (data.check_warning) {
+        toast(`检查完成，部分在线源检测失败: ${data.check_warning}`, true);
+      } else {
+        toast("检查完成：所有已安装软件均为最新版本");
+      }
+    }
   } catch (err) {
     toast(err.message, true);
+  } finally {
+    if (forceCheck) {
+      softwareChecking = false;
+      if (checkBtn) {
+        checkBtn.disabled = false;
+        checkBtn.textContent = "检查更新";
+      }
+    }
   }
 }
 
@@ -1618,12 +1704,15 @@ function renderSoftwareTable(items) {
       <tbody>
         ${items.map((item) => {
           const busy = softwareBusyId === item.id;
+          const canUpdate = Boolean(item.installed && item.update_available);
+          const updateBadge = canUpdate
+            ? ` <span class="badge badge-purple">可更新${item.latest_version ? ` → ${esc(item.latest_version)}` : ""}</span>`
+            : (item.installed && item.latest_version ? ` <span class="muted" style="font-size:11px;margin-left:4px">已是最新</span>` : "");
           const statusBadge = item.installed
-            ? `<span class="badge badge-ok">已安装</span>${item.running ? ` <span class="badge badge-blue">运行中</span>` : ""}`
+            ? `<span class="badge badge-ok">已安装</span>${item.running ? ` <span class="badge badge-blue">运行中</span>` : ""}${updateBadge}`
             : `<span class="badge badge-warn">未安装</span>`;
-          const installLabel = item.installed
-            ? (item.supports_update ? "更新" : "重装")
-            : "安装";
+          const showPrimaryBtn = !item.installed || canUpdate;
+          const actionLabel = item.installed ? "更新" : "安装";
           return `
             <tr>
               <td>
@@ -1634,10 +1723,11 @@ function renderSoftwareTable(items) {
               <td>
                 <div>${statusBadge}</div>
                 ${item.version ? `<div class="muted" style="font-size:11px;margin-top:3px">${esc(item.version)}</div>` : ""}
+                ${(!item.installed && item.latest_version) ? `<div class="muted" style="font-size:11px;margin-top:3px">可用版本: ${esc(item.latest_version)}</div>` : ""}
               </td>
               <td style="text-align:right;white-space:nowrap">
                 <div class="actions" style="justify-content:flex-end">
-                  ${(!item.installed || item.supports_update) ? `<button type="button" class="btn ${item.installed ? "btn-secondary" : "btn-primary"} btn-sm" ${busy ? "disabled" : ""} onclick="installSoftware('${esc(item.id)}', '${esc(item.name)}')">${busy ? "处理中..." : installLabel}</button>` : ""}
+                  ${showPrimaryBtn ? `<button type="button" class="btn ${item.installed ? "btn-secondary" : "btn-primary"} btn-sm" ${busy ? "disabled" : ""} onclick="installSoftware('${esc(item.id)}', '${esc(item.name)}', ${item.installed ? "true" : "false"})">${busy ? "处理中..." : actionLabel}</button>` : ""}
                   ${item.installed ? `<button type="button" class="btn btn-danger btn-sm" ${busy ? "disabled" : ""} onclick="uninstallSoftware('${esc(item.id)}', '${esc(item.name)}')">卸载</button>` : ""}
                 </div>
               </td>
@@ -1649,24 +1739,30 @@ function renderSoftwareTable(items) {
   `;
 }
 
-window.installSoftware = async (id, name) => {
+window.installSoftware = async (id, name, isUpdate = false) => {
   if (softwareBusyId) return;
+  const verb = isUpdate ? "更新" : "安装";
   softwareBusyId = id;
-  toast(`正在安装 ${name}，请稍候...`);
+  if (state.softwareItems) renderSoftwareTable(state.softwareItems);
+  toast(`正在${verb} ${name}，请稍候...`);
   try {
     const res = await api("POST", `/api/software/${encodeURIComponent(id)}/install`);
     if (res.apply_warning) {
-      toast(`${name} 安装完成，启动告警: ${res.apply_warning}`, true);
+      toast(`${name} ${verb}完成，启动告警: ${res.apply_warning}`, true);
     } else {
-      toast(`${name} 安装完成${res.version ? ` (${res.version})` : ""}`);
+      toast(`${name} ${verb}完成${res.version ? ` (${res.version})` : ""}`);
     }
-    if (res.items) renderSoftwareTable(res.items);
-    else await loadSoftware();
+    if (res.items) {
+      state.softwareItems = res.items;
+      renderSoftwareTable(res.items);
+    } else {
+      await loadSoftware(false);
+    }
   } catch (err) {
-    toast(`${name} 安装失败: ${err.message}`, true);
+    toast(`${name} ${verb}失败: ${err.message}`, true);
   } finally {
     softwareBusyId = "";
-    loadSoftware();
+    loadSoftware(false);
   }
 };
 
@@ -1677,21 +1773,27 @@ window.uninstallSoftware = async (id, name) => {
     : (id === "wireguard-tools" ? "\n⚠️ 卸载 wireguard-tools 会停止当前 WireGuard IPv6 分发隧道。" : "");
   if (!confirm(`确定卸载「${name}」吗？${extraWarn}`)) return;
   softwareBusyId = id;
+  if (state.softwareItems) renderSoftwareTable(state.softwareItems);
   toast(`正在卸载 ${name}，请稍候...`);
   try {
     const res = await api("POST", `/api/software/${encodeURIComponent(id)}/uninstall`);
     toast(`${name} 已卸载`);
-    if (res.items) renderSoftwareTable(res.items);
-    else await loadSoftware();
+    if (res.items) {
+      state.softwareItems = res.items;
+      renderSoftwareTable(res.items);
+    } else {
+      await loadSoftware(false);
+    }
   } catch (err) {
     toast(`${name} 卸载失败: ${err.message}`, true);
   } finally {
     softwareBusyId = "";
-    loadSoftware();
+    loadSoftware(false);
   }
 };
 
-$("btn-refresh-software").addEventListener("click", loadSoftware);
+$("btn-check-software").addEventListener("click", () => loadSoftware(true));
+$("btn-refresh-software").addEventListener("click", () => loadSoftware(false));
 
 async function loadSettings() {
   loadSoftware();
@@ -1759,8 +1861,19 @@ $("settings-form").addEventListener("submit", async (e) => {
 });
 
 async function loadAll() {
-  await loadDashboard();
-  await loadIPsAndInterfaces();
+  const tab = getTabFromLocation();
+  await activateTab(tab, { historyMode: "replace", load: true });
+  if (tab === "dashboard") {
+    await loadIPsAndInterfaces();
+  } else if (tab !== "settings") {
+    api("GET", "/api/status")
+      .then((statusData) => {
+        if (statusData.panel_version && $("sidebar-version")) {
+          $("sidebar-version").textContent = `Realm + nftables · ${statusData.panel_version}`;
+        }
+      })
+      .catch(() => {});
+  }
 }
 
 // Init

@@ -30,6 +30,10 @@ func newTestServer(t *testing.T, user, pass string) (*Server, *store.Store, http
 	}
 	wm := wg.NewManager(st, netmgr.NewManager(), dir)
 	srv := NewServer(st, nil, nil, wm)
+	srv.swUpdates.realmFetcher = func() (string, error) { return "v2.9.6", nil }
+	srv.swUpdates.pkgChecker = func(refresh bool, pkgs ...string) map[string]wg.PackageStatus {
+		return map[string]wg.PackageStatus{}
+	}
 	return srv, st, srv.Handler()
 }
 
@@ -1033,6 +1037,130 @@ func TestWireGuardTrafficLimitPeerAndAutoDiscovery(t *testing.T) {
 	}, clientIP, cookie)
 	if okReset.Code != http.StatusOK {
 		t.Fatalf("expected 200 enabling after reset_traffic, got %d (%s)", okReset.Code, okReset.Body.String())
+	}
+}
+
+func TestUISPARoutesServeIndexHTML(t *testing.T) {
+	_, _, h := newTestServer(t, "admin", "StrongPass!2026")
+	prevVer := AppVersion
+	AppVersion = "v1.2.3-spa"
+	defer func() { AppVersion = prevVer }()
+
+	for _, p := range []string{"/", "/index.html", "/dashboard", "/rules", "/wg", "/configs", "/settings", "/settings/"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8090"+p, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: expected 200, got %d", p, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/html") {
+			t.Fatalf("GET %s: expected text/html content type, got %q", p, ct)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `/app.js?v=v1.2.3-spa`) || !strings.Contains(body, `/style.css?v=v1.2.3-spa`) {
+			t.Fatalf("GET %s: expected versioned asset URLs in index.html", p)
+		}
+	}
+
+	for _, p := range []string{"/not-a-route", "/settings/extra", "/api/not-found"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8090"+p, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("GET %s: expected 404, got %d", p, rec.Code)
+		}
+	}
+}
+
+func TestSoftwareUpdateDetectionAndSemver(t *testing.T) {
+	cases := []struct {
+		cur, latest string
+		want        int
+	}{
+		{"Realm 2.9.6 [brutal][batched-udp]", "v2.9.6", 0},
+		{"Realm 2.9.5 [brutal]", "v2.9.6", -1},
+		{"Realm 2.9.10", "v2.9.6", 1},
+		{"v2.9", "v2.9.1", -1},
+		{"unknown", "v2.9.6", 0},
+		{"Realm 2.9.6", "", 0},
+	}
+	for _, tc := range cases {
+		if got := compareSemver(tc.cur, tc.latest); got != tc.want {
+			t.Fatalf("compareSemver(%q, %q) = %d, want %d", tc.cur, tc.latest, got, tc.want)
+		}
+	}
+
+	srv, _, h := newTestServer(t, "admin", "StrongPass!2026")
+	realmCalls := 0
+	pkgRefreshFlags := []bool{}
+	srv.swUpdates.realmFetcher = func() (string, error) {
+		realmCalls++
+		if realmCalls == 1 {
+			return "v2.9.6", nil
+		}
+		return "v2.9.7", nil
+	}
+	srv.swUpdates.pkgChecker = func(refresh bool, pkgs ...string) map[string]wg.PackageStatus {
+		pkgRefreshFlags = append(pkgRefreshFlags, refresh)
+		return map[string]wg.PackageStatus{
+			"wireguard-tools": {InstalledVersion: "1.0.20210914-1", LatestVersion: "1.0.20210914-1", UpdateAvailable: false},
+			"ndppd":           {InstalledVersion: "0.2.5-6build1", LatestVersion: "0.2.5-7", UpdateAvailable: true},
+			"nftables":        {InstalledVersion: "1.0.9-1", LatestVersion: "1.1.3-1", UpdateAvailable: true},
+		}
+	}
+
+	clientIP := "203.0.113.91:12345"
+	loginRec := postJSON(t, h, http.MethodPost, "/api/login", map[string]string{
+		"username": "admin",
+		"password": "StrongPass!2026",
+	}, clientIP)
+	cookie := loginRec.Result().Cookies()[0]
+
+	fetch := func(path string) []softwareItem {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8090"+path, nil)
+		req.Host = "127.0.0.1:8090"
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d (%s)", path, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Items []softwareItem `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out.Items
+	}
+
+	// 1st call populates cache
+	items1 := fetch("/api/software")
+	if realmCalls != 1 {
+		t.Fatalf("expected 1 realm fetch on cold cache, got %d", realmCalls)
+	}
+	if len(items1) != 4 || items1[0].LatestVersion != "v2.9.6" {
+		t.Fatalf("unexpected items1: %+v", items1)
+	}
+	for _, it := range items1 {
+		if !it.SupportsUpdate {
+			t.Fatalf("expected all software items to support updates, got %+v", it)
+		}
+	}
+
+	// 2nd normal call reuses cached realm latest version without re-fetching GitHub
+	items2 := fetch("/api/software")
+	if realmCalls != 1 || items2[0].LatestVersion != "v2.9.6" {
+		t.Fatalf("expected cached realm version on normal GET, calls=%d latest=%q", realmCalls, items2[0].LatestVersion)
+	}
+
+	// 3rd call with ?check=1 bypasses cache and passes refresh=true to pkgChecker
+	items3 := fetch("/api/software?check=1")
+	if realmCalls != 2 || items3[0].LatestVersion != "v2.9.7" {
+		t.Fatalf("expected forced check to refresh realm latest to v2.9.7, calls=%d latest=%q", realmCalls, items3[0].LatestVersion)
+	}
+	if len(pkgRefreshFlags) != 3 || pkgRefreshFlags[0] || pkgRefreshFlags[1] || !pkgRefreshFlags[2] {
+		t.Fatalf("unexpected pkg refresh flags: %+v", pkgRefreshFlags)
 	}
 }
 
