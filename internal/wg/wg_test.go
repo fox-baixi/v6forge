@@ -654,4 +654,63 @@ func TestAllocatePeerFromPoolExcludesReservedAndForwarding(t *testing.T) {
 	}
 }
 
+func TestProbeSingleIPv6EgressAndNATAllocators(t *testing.T) {
+	mgr := NewManager(nil, nil, t.TempDir())
+	mgr.SetProbeDialFunc(func(ctx context.Context, srcIP string) (string, error) {
+		return "[2606:4700:4700::1111]:443", nil
+	})
+
+	nat6Probe := mgr.ProbeSingleIPv6Egress("eth0", []string{"2001:db8:9::1/64"}, nil)
+	if !nat6Probe.Passed || nat6Probe.Mode != "nat6" || nat6Probe.ReservedHostIPv6 != "2001:db8:9::1" {
+		t.Fatalf("expected nat6 probe pass, got %+v", nat6Probe)
+	}
+
+	c4, ip4, err := AllocateNAT4IP(nil)
+	if err != nil || c4 != "10.66.66.2/32" || ip4 != "10.66.66.2" {
+		t.Fatalf("unexpected AllocateNAT4IP result: %s %s %v", c4, ip4, err)
+	}
+	c4b, _, err := AllocateNAT4IP([]model.WGPeer{{AssignedCIDR: c4}})
+	if err != nil || c4b != "10.66.66.3/32" {
+		t.Fatalf("expected next NAT4 IP 10.66.66.3/32, got %s %v", c4b, err)
+	}
+
+	c6, ip6, err := AllocateNAT6IP(nil)
+	if err != nil || c6 != "fd52:5061:6e65:6c00::2/128" || ip6 != "fd52:5061:6e65:6c00::2" {
+		t.Fatalf("unexpected AllocateNAT6IP result: %s %s %v", c6, ip6, err)
+	}
+
+	nft := BuildWGNATScript("wg-v6", "eth0", "eth0", true, true)
+	for _, want := range []string{"table inet v6forge_wg_nat", "10.66.66.0/24", "fd52:5061:6e65:6c00::/64", "masquerade"} {
+		if !strings.Contains(nft, want) {
+			t.Fatalf("expected WG NAT nftables script to contain %q, got:\n%s", want, nft)
+		}
+	}
+
+	cfg := model.WGConfig{
+		ServerPublicKey: "SERVER_PUB_KEY",
+		Endpoint:        "203.0.113.10",
+		ListenPort:      51820,
+		MTU:             1420,
+	}
+	v4Peer := model.WGPeer{
+		Name:         "pure-v6-client",
+		DistMode:     model.WGDistIPv4NAT,
+		AssignedCIDR: c4,
+		ClientIP:     ip4,
+		Priority:     model.WGPriorityAuto,
+	}
+	conf, err := BuildClientConfig(cfg, v4Peer, "CLIENT_PRIV_KEY")
+	if err != nil {
+		t.Fatalf("BuildClientConfig ipv4_nat failed: %v", err)
+	}
+	for _, want := range []string{"Address = 10.66.66.2/32", "AllowedIPs = 0.0.0.0/0", "203.0.113.10/32", "table 51821", "table 51822"} {
+		if !strings.Contains(conf, want) {
+			t.Fatalf("expected ipv4_nat client conf to contain %q, got:\n%s", want, conf)
+		}
+	}
+	if strings.Contains(conf, "AllowedIPs = ::/0") {
+		t.Fatalf("ipv4_nat client conf must NOT route IPv6:\n%s", conf)
+	}
+}
+
 

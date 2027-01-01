@@ -193,7 +193,7 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 
 	probe := s.wgMgr.ProbePrefixPermission(prefix, iface, exclude)
 
-	// Fallback: if full /64 prefix permission is unavailable, check whether the host has
+	// Fallback 1: if full /64 prefix permission is unavailable, check whether the host has
 	// multiple discrete static public IPv6 addresses (reserving 1 default IPv6 for the host).
 	if !probe.Passed && iface != "" {
 		curCfg := s.store.WGConfig()
@@ -207,7 +207,31 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 		} else if len(candidates) >= 2 {
 			// Host had >=2 static IPv6s but connectivity check failed; surface that specific error.
 			probe = staticProbe
+		} else if len(candidates) == 1 {
+			// Fallback 2: host has only 1 public IPv6 -> allow shared NAT66 IPv6 egress-only mode.
+			nat6Probe := s.wgMgr.ProbeSingleIPv6Egress(iface, candidates, gateways)
+			if nat6Probe.Passed {
+				if nat6Probe.Prefix == "" && prefix != "" {
+					nat6Probe.Prefix = prefix
+				}
+				probe = nat6Probe
+			}
 		}
+	}
+
+	// Always detect host IPv4 egress capability (for pure-IPv6 peers needing IPv4 egress).
+	v4Avail, v4Iface, v4OutIP := wg.DetectIPv4Egress(hostIfaces)
+	probe.IPv4EgressAvailable = v4Avail
+	probe.IPv4Interface = v4Iface
+	probe.IPv4OutIP = v4OutIP
+	if !probe.Passed && v4Avail {
+		probe.Passed = true
+		if probe.Interface == "" {
+			probe.Interface = v4Iface
+		}
+		probe.Message = fmt.Sprintf("检测通过（仅 IPv4 共享出口模式）：将通过 %s (%s) 提供共享 IPv4 出口 (NAT4)", v4OutIP, v4Iface)
+	} else if probe.Passed && v4Avail {
+		probe.Message += fmt.Sprintf(" · 同时支持 IPv4 共享出口 (%s)", v4OutIP)
 	}
 
 	// Compute default PUBLIC IPv4 endpoint OUTSIDE the Store write lock (never auto-fill private NAT IPv4!).
@@ -228,7 +252,7 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 			if probe.Interface != "" && (c.ParentInterface == "" || c.ParentInterface != probe.Interface) {
 				c.ParentInterface = probe.Interface
 			}
-			if probe.Mode == "static_pool" {
+			if probe.Mode == "static_pool" || probe.Mode == "nat6" || probe.Mode == "" {
 				c.EnrollDefaultPrefix = 128
 			}
 			if c.Endpoint == "" && detectedEndpoint != "" {
@@ -408,10 +432,11 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Name         string               `json:"name"`
-		PrefixLen    int                  `json:"prefix_len"`
-		Priority     model.WGPriorityMode `json:"priority"`
-		ConnectMode  model.WGConnectMode  `json:"connect_mode"`  // auto (default), forward, reverse
+		Name           string               `json:"name"`
+		DistMode       model.WGDistMode     `json:"dist_mode,omitempty"` // auto (default), ipv6_public, ipv6_nat, ipv4_nat
+		PrefixLen      int                  `json:"prefix_len"`
+		Priority       model.WGPriorityMode `json:"priority"`
+		ConnectMode    model.WGConnectMode  `json:"connect_mode"`  // auto (default), forward, reverse
 		PeerEndpoint   string               `json:"peer_endpoint"` // required for manual reverse mode
 		PeerPort       int                  `json:"peer_port"`     // default 51820
 		TrafficLimitGB float64              `json:"traffic_limit_gb,omitempty"`
@@ -429,10 +454,16 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !cfg.PrefixProbe.Passed {
-		writeError(w, http.StatusForbidden, "未通过完整 IPv6 网段权限检测，该功能暂不开放")
+		writeError(w, http.StatusForbidden, "未通过网络权限检测，请先点击「检测网络权限」")
 		return
 	}
-	if cfg.PrefixProbe.Mode != "static_pool" && cfg.ParentCIDR == "" {
+
+	distMode, err := resolvePeerDistMode(cfg, req.DistMode, nil, nil)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if distMode == model.WGDistIPv6Public && cfg.PrefixProbe.Mode != "static_pool" && cfg.ParentCIDR == "" {
 		writeError(w, http.StatusBadRequest, "请先检测并配置父 IPv6 网段")
 		return
 	}
@@ -486,7 +517,7 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		prefixLen = 128
 	}
 
-	assignedCIDR, clientIP, err := s.wgAllocateForPeer(cfg, prefixLen, strings.TrimSpace(req.CustomCIDR))
+	assignedCIDR, clientIP, err := s.wgAllocateForPeerMode(cfg, distMode, prefixLen, strings.TrimSpace(req.CustomCIDR))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -512,6 +543,7 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		Name:              name,
 		Enabled:           true,
 		Status:            "active",
+		DistMode:          distMode,
 		AssignedCIDR:      assignedCIDR,
 		ClientIP:          clientIP,
 		Priority:          prio,
@@ -1004,9 +1036,10 @@ func (s *Server) buildNegotiateKVResponse(cfg model.WGConfig, peer model.WGPeer,
 	}
 
 	return fmt.Sprintf(
-		"ASSIGNED_CIDR=%s\nADDR_WITH_MASK=%s\nSERVER_PUBKEY=%s\nPSK=%s\nMTU=%d\nPRIORITY=%s\nSERVER_V4_EP=%s\nSERVER_V6_EP=%s\nSERVER_V6_HOST=%s\nSERVER_IS_NAT_V4=%t\nSERVER_HAS_OUT_V4=%t\nCONNECT_MODE=%s\n",
+		"ASSIGNED_CIDR=%s\nADDR_WITH_MASK=%s\nDIST_MODE=%s\nSERVER_PUBKEY=%s\nPSK=%s\nMTU=%d\nPRIORITY=%s\nSERVER_V4_EP=%s\nSERVER_V6_EP=%s\nSERVER_V6_HOST=%s\nSERVER_IS_NAT_V4=%t\nSERVER_HAS_OUT_V4=%t\nCONNECT_MODE=%s\n",
 		peer.AssignedCIDR,
 		addrWithMask,
+		string(wg.EffectiveDistMode(peer)),
 		cfg.ServerPublicKey,
 		peer.PresharedKey,
 		mtu,
@@ -1038,6 +1071,9 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 		Token          string               `json:"token"`
 		Name           string               `json:"name"`
 		PublicKey      string               `json:"public_key"`
+		DistMode       model.WGDistMode     `json:"dist_mode,omitempty"`
+		HasIPv4        *bool                `json:"has_ipv4,omitempty"`
+		HasIPv6        *bool                `json:"has_ipv6,omitempty"`
 		Priority       model.WGPriorityMode `json:"priority"`
 		PrefixLen      int                  `json:"prefix_len"`
 		ConnectMode    model.WGConnectMode  `json:"connect_mode"`
@@ -1193,10 +1229,15 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cfg.PrefixProbe.Mode == "static_pool" {
+	distMode, err := resolvePeerDistMode(cfg, req.DistMode, req.HasIPv4, req.HasIPv6)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if distMode != model.WGDistIPv6Public || cfg.PrefixProbe.Mode == "static_pool" {
 		prefixLen = 128
 	}
-	assignedCIDR, peerClientIP, err := s.wgAllocateForPeer(cfg, prefixLen, "")
+	assignedCIDR, peerClientIP, err := s.wgAllocateForPeerMode(cfg, distMode, prefixLen, "")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1216,6 +1257,7 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 		Name:              name,
 		Enabled:           true,
 		Status:            "active",
+		DistMode:          distMode,
 		AssignedCIDR:      assignedCIDR,
 		ClientIP:          peerClientIP,
 		Priority:          prio,
@@ -1694,22 +1736,90 @@ func (s *Server) wgStaticPoolStats(cfg model.WGConfig) *wgStaticPoolSummary {
 	return stats
 }
 
-func (s *Server) wgAllocateForPeer(cfg model.WGConfig, prefixLen int, customCIDR string) (assignedCIDR, clientIP string, err error) {
-	exclude := s.wgAllocationExcludes(cfg)
-	if cfg.PrefixProbe.Mode == "static_pool" {
-		if prefixLen != 0 && prefixLen != 128 {
-			return "", "", errors.New("当前为独立 IPv6 池模式，仅支持分发 /128 单地址")
+// resolvePeerDistMode decides what resource a WireGuard peer receives:
+// - If host has a public IPv6 prefix or static pool: give public IPv6 (which is already both ingress+egress,
+//   so no extra NAT egress is stacked), UNLESS the remote peer explicitly lacks IPv4 and host has IPv4 egress.
+// - If host has no public IPv6 subnet/pool: fill whichever stack the remote peer is missing via shared NAT6/NAT4 egress.
+func resolvePeerDistMode(cfg model.WGConfig, requested model.WGDistMode, hasIPv4, hasIPv6 *bool) (model.WGDistMode, error) {
+	p := cfg.PrefixProbe
+	hasPublicV6 := p.Mode == "prefix" || p.Mode == "static_pool" || (p.Mode == "" && p.Passed && strings.TrimSpace(cfg.ParentCIDR) != "")
+	hasNAT6 := p.Mode == "nat6"
+	hasNAT4 := p.IPv4EgressAvailable
+
+	switch requested {
+	case model.WGDistIPv4NAT:
+		if !hasNAT4 {
+			return "", errors.New("当前宿主机未检测到可用 IPv4 出口，无法分发 IPv4 共享出口")
 		}
-		poolIPs := s.wgStaticPoolIPs(cfg)
+		return model.WGDistIPv4NAT, nil
+	case model.WGDistIPv6NAT:
+		if hasPublicV6 {
+			// Public IPv6 subnet/pool already serves as egress; never stack NAT6 when public IPv6 is available.
+			return model.WGDistIPv6Public, nil
+		}
+		if !hasNAT6 {
+			return "", errors.New("当前宿主机未检测到可用 IPv6，无法分发 IPv6 出口")
+		}
+		return model.WGDistIPv6NAT, nil
+	case model.WGDistIPv6Public:
+		if hasPublicV6 {
+			return model.WGDistIPv6Public, nil
+		}
+		if hasNAT6 {
+			return model.WGDistIPv6NAT, nil
+		}
+		return "", errors.New("当前宿主机未检测到可用 IPv6")
+	case "", model.WGDistAuto:
+		// Pure IPv6 peer (lacks IPv4) -> give IPv4 egress without consuming host IPv6.
+		if hasIPv4 != nil && !*hasIPv4 && hasNAT4 {
+			return model.WGDistIPv4NAT, nil
+		}
+		// Host has public IPv6 prefix/pool -> give public IPv6 (no extra NAT egress).
+		if hasPublicV6 {
+			return model.WGDistIPv6Public, nil
+		}
+		// No public IPv6 subnet/pool -> fill whatever stack the remote peer is missing.
+		if hasIPv6 != nil && !*hasIPv6 && hasNAT6 {
+			return model.WGDistIPv6NAT, nil
+		}
+		if hasIPv4 != nil && !*hasIPv4 && hasNAT4 {
+			return model.WGDistIPv4NAT, nil
+		}
+		if hasNAT6 {
+			return model.WGDistIPv6NAT, nil
+		}
+		if hasNAT4 {
+			return model.WGDistIPv4NAT, nil
+		}
+		return "", errors.New("宿主机未检测到可用的 IPv6 或 IPv4 分发能力，请先点击「检测网络权限」")
+	default:
+		return "", fmt.Errorf("无效的分发模式: %s", requested)
+	}
+}
+
+func (s *Server) wgAllocateForPeerMode(cfg model.WGConfig, distMode model.WGDistMode, prefixLen int, customCIDR string) (assignedCIDR, clientIP string, err error) {
+	switch distMode {
+	case model.WGDistIPv4NAT:
+		return wg.AllocateNAT4IP(cfg.Peers)
+	case model.WGDistIPv6NAT:
+		return wg.AllocateNAT6IP(cfg.Peers)
+	default:
+		exclude := s.wgAllocationExcludes(cfg)
+		if cfg.PrefixProbe.Mode == "static_pool" {
+			if prefixLen != 0 && prefixLen != 128 {
+				return "", "", errors.New("当前为独立 IPv6 池模式，仅支持分发 /128 单地址")
+			}
+			poolIPs := s.wgStaticPoolIPs(cfg)
+			if customCIDR != "" {
+				return validateCustomPoolCIDR(poolIPs, customCIDR, exclude, cfg.Peers)
+			}
+			return wg.AllocatePeerFromPool(poolIPs, exclude, cfg.Peers)
+		}
 		if customCIDR != "" {
-			return validateCustomPoolCIDR(poolIPs, customCIDR, exclude, cfg.Peers)
+			return validateCustomPeerCIDR(cfg.ParentCIDR, customCIDR, exclude, cfg.Peers)
 		}
-		return wg.AllocatePeerFromPool(poolIPs, exclude, cfg.Peers)
+		return wg.AllocatePeerRange(cfg.ParentCIDR, prefixLen, exclude, cfg.Peers)
 	}
-	if customCIDR != "" {
-		return validateCustomPeerCIDR(cfg.ParentCIDR, customCIDR, exclude, cfg.Peers)
-	}
-	return wg.AllocatePeerRange(cfg.ParentCIDR, prefixLen, exclude, cfg.Peers)
 }
 
 func validateCustomPoolCIDR(poolIPs []string, custom string, excludeIPs []string, peers []model.WGPeer) (assignedCIDR, clientIP string, err error) {

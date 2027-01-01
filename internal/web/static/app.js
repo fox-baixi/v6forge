@@ -815,21 +815,31 @@ function renderWGPanel() {
   const cfg = wg.config || {};
   const probe = cfg.prefix_probe || {};
   const passed = Boolean(probe.passed);
+  const isPrefixMode = passed && (probe.mode === "prefix" || (!probe.mode && Boolean(probe.prefix)));
   const isStaticPool = passed && probe.mode === "static_pool";
+  const isNAT6 = passed && probe.mode === "nat6";
+  const hasIPv4Egress = Boolean(probe.ipv4_egress_available);
   const poolStats = wg.static_pool_stats || null;
 
-  let probeBadge = `<span class="badge badge-warn">IPv6 未检测</span>`;
+  let probeBadge = `<span class="badge badge-warn">网络未检测</span>`;
   if (probe.checked_at) {
     if (isStaticPool) {
       const avail = poolStats ? poolStats.available : (probe.static_pool_ips || []).length;
       const total = poolStats ? poolStats.total : (probe.static_pool_ips || []).length;
       probeBadge = `<span class="badge badge-ok" title="${esc(probe.message || "")}">独立 IPv6 池 (${avail}/${total} 可用)</span>`;
-    } else if (passed) {
+    } else if (isNAT6) {
+      probeBadge = `<span class="badge badge-ok" title="${esc(probe.message || "")}">单 IPv6 纯出口 (NAT6)</span>`;
+    } else if (isPrefixMode) {
       probeBadge = `<span class="badge badge-ok">/64 已通过 (${esc(probe.prefix)})</span>`;
+    } else if (passed && hasIPv4Egress) {
+      probeBadge = `<span class="badge badge-ok" title="${esc(probe.message || "")}">仅 IPv4 出口 (NAT4)</span>`;
     } else {
-      probeBadge = `<span class="badge badge-err">IPv6 无分发权限</span>`;
+      probeBadge = `<span class="badge badge-err">无可用分发能力</span>`;
     }
   }
+  const v4EgressBadge = passed && hasIPv4Egress && (isPrefixMode || isStaticPool || isNAT6)
+    ? `<span class="badge badge-blue" title="对端缺 IPv4 时自动提供共享 IPv4 出口 (${esc(probe.ipv4_out_ip || "")})">IPv4 出口可用</span>`
+    : "";
   const reservedInfo = isStaticPool && probe.reserved_host_ipv6
     ? `<span class="muted">保留默认: <code>${esc(probe.reserved_host_ipv6)}</code></span>`
     : "";
@@ -847,6 +857,7 @@ function renderWGPanel() {
 
   $("wg-status-badges").innerHTML = `
     ${probeBadge}
+    ${v4EgressBadge}
     ${reservedInfo}
     ${toolBadge}
     ${runBadge}
@@ -859,22 +870,32 @@ function renderWGPanel() {
   $("btn-wg-probe").className = passed ? "btn btn-ghost btn-sm" : "btn btn-primary btn-sm";
   $("btn-wg-open-add").disabled = !passed;
 
-  // In static_pool mode only /128 single addresses can be distributed.
+  // Only full /64 prefix mode supports < /128 subnet delegation.
+  const onlySingle128 = !isPrefixMode;
   ["wg-peer-prefix", "wg-enroll-prefix", "wg-ad-opt-prefix"].forEach((selId) => {
     const sel = $(selId);
     if (!sel) return;
     Array.from(sel.options).forEach((opt) => {
       if (opt.value && opt.value !== "128") {
-        opt.disabled = isStaticPool;
+        opt.disabled = onlySingle128;
       }
     });
-    if (isStaticPool && sel.value && sel.value !== "128") {
+    if (onlySingle128 && sel.value && sel.value !== "128") {
       sel.value = "128";
     }
   });
 
+  const distSel = $("wg-peer-dist-mode");
+  if (distSel) {
+    const hasAnyV6 = isPrefixMode || isStaticPool || isNAT6;
+    Array.from(distSel.options).forEach((opt) => {
+      if (opt.value === "ipv6_public") opt.disabled = !hasAnyV6;
+      if (opt.value === "ipv4_nat") opt.disabled = !hasIPv4Egress;
+    });
+  }
+
   if (!passed) {
-    $("wg-locked-notice").innerHTML = `<strong>🔒 功能未开放：</strong>需先验证服务器拥有完整 IPv6 网段权限或至少 2 条独立公网 IPv6（保留 1 条默认主 IPv6 给宿主机）。请点击上方 <strong>「检测 IPv6 权限」</strong>。${probe.message ? `<div style="margin-top:4px;font-size:12px;opacity:.9">${esc(probe.message)}</div>` : ""}`;
+    $("wg-locked-notice").innerHTML = `<strong>🔒 功能未开放：</strong>请先点击上方 <strong>「检测网络权限」</strong> 自动识别本机 IPv6 网段 / 独立 IPv6 池 / 单 IP 共享出口能力。${probe.message ? `<div style="margin-top:4px;font-size:12px;opacity:.9">${esc(probe.message)}</div>` : ""}`;
     $("wg-locked-notice").classList.remove("hidden");
   } else {
     $("wg-locked-notice").classList.add("hidden");
@@ -1000,7 +1021,8 @@ function renderWGPeersTable(peers, liveMap, staleDays, totalCount) {
               <td>
                 <div class="km-ip-cell">
                   <code title="${esc(p.assigned_cidr)}">${esc(shortenIPv6CIDR(p.assigned_cidr))}</code>
-                  <button type="button" class="icon-btn" title="复制分配 IPv6" onclick="copyText('${esc(p.assigned_cidr)}', 'IPv6 地址')">📋</button>
+                  ${p.dist_mode === "ipv4_nat" ? `<span class="badge badge-blue">NAT4 出口</span>` : (p.dist_mode === "ipv6_nat" ? `<span class="badge badge-purple">NAT6 出口</span>` : "")}
+                  <button type="button" class="icon-btn" title="复制分配地址" onclick="copyText('${esc(p.assigned_cidr)}', '分配地址')">📋</button>
                 </div>
               </td>
               <td>
@@ -1298,6 +1320,7 @@ $("wg-peer-form").addEventListener("submit", async (e) => {
   try {
     const res = await api("POST", "/api/wg/peers", {
       name: $("wg-peer-name").value.trim(),
+      dist_mode: $("wg-peer-dist-mode") ? ($("wg-peer-dist-mode").value || "auto") : "auto",
       prefix_len: Number($("wg-peer-prefix").value) || 128,
       priority: $("wg-peer-priority").value || "auto",
       connect_mode: connectMode,

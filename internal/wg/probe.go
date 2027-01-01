@@ -317,3 +317,107 @@ func parseRouteGetSrc(out string) string {
 	return ""
 }
 
+// ProbeSingleIPv6Egress checks whether a host with only 1 public IPv6 can still
+// provide shared NAT66 IPv6 egress-only service via ULA + nftables masquerade.
+func (m *Manager) ProbeSingleIPv6Egress(iface string, candidateIPs []string, gateways map[string]string) model.WGPrefixProbe {
+	now := time.Now().UTC()
+	iface = strings.TrimSpace(iface)
+	res := model.WGPrefixProbe{
+		Interface: iface,
+		CheckedAt: now,
+	}
+	if iface == "" {
+		res.Message = "未指定绑定的物理网卡"
+		return res
+	}
+
+	var singleIP string
+	for _, raw := range candidateIPs {
+		s := strings.TrimSpace(raw)
+		if idx := strings.IndexByte(s, '/'); idx > 0 {
+			s = s[:idx]
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			continue
+		}
+		a = a.Unmap()
+		if !a.Is6() || !a.IsGlobalUnicast() || a.IsPrivate() {
+			continue
+		}
+		canon := a.String()
+		if _, isGW := gateways[canon]; isGW {
+			continue
+		}
+		singleIP = canon
+		break
+	}
+	if singleIP == "" {
+		res.Message = "本机未检测到可用公网 IPv6"
+		return res
+	}
+	res.ReservedHostIPv6 = singleIP
+	res.ProbeIP = singleIP
+
+	if m.probeDialFn != nil || runtime.GOOS == "linux" {
+		dialFn := m.probeDialFn
+		if dialFn == nil {
+			dialFn = dialFromIPv6
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		target, err := dialFn(ctx, singleIP)
+		if err != nil {
+			res.Passed = false
+			res.Message = fmt.Sprintf("本机单条 IPv6 (%s) 无法连通公网 IPv6: %v", singleIP, err)
+			return res
+		}
+		res.Passed = true
+		res.Mode = "nat6"
+		res.Message = fmt.Sprintf("检测通过（单 IPv6 纯出口模式）：将通过 %s 提供共享 IPv6 出口（NAT66，已验证 -> %s）", singleIP, target)
+		return res
+	}
+
+	res.Passed = true
+	res.Mode = "nat6"
+	res.Message = fmt.Sprintf("检测通过（单 IPv6 纯出口模式）：将通过 %s 提供共享 IPv6 出口（NAT66）", singleIP)
+	return res
+}
+
+// DetectIPv4Egress detects whether the host has an IPv4 outbound interface and source IP
+// capable of providing shared NAT44 IPv4 egress for WireGuard peers.
+func DetectIPv4Egress(hostIfaces []model.SystemInterface) (available bool, iface string, outIP string) {
+	if runtime.GOOS == "linux" {
+		for _, dst := range []string{"1.1.1.1", "8.8.8.8"} {
+			out, err := runCmd(3*time.Second, "ip", "-4", "route", "get", dst)
+			if err != nil {
+				continue
+			}
+			fields := strings.Fields(out)
+			var dev, src string
+			for i := 0; i < len(fields)-1; i++ {
+				if fields[i] == "dev" && dev == "" {
+					dev = fields[i+1]
+				}
+				if fields[i] == "src" && src == "" {
+					if a, err := netip.ParseAddr(strings.TrimSpace(fields[i+1])); err == nil && a.Unmap().Is4() {
+						src = a.Unmap().String()
+					}
+				}
+			}
+			if dev != "" && src != "" {
+				return true, dev, src
+			}
+		}
+	}
+	for _, nic := range hostIfaces {
+		for _, raw := range nic.IPv4Addrs {
+			s := strings.TrimSpace(strings.Split(raw, "/")[0])
+			if a, err := netip.ParseAddr(s); err == nil && a.Unmap().Is4() && !a.IsLoopback() {
+				return true, nic.Name, a.Unmap().String()
+			}
+		}
+	}
+	return false, "", ""
+}
+

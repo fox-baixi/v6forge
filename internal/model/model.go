@@ -126,19 +126,35 @@ const (
 	WGPriorityInboundOnly WGPriorityMode = "inbound_only"
 )
 
-// WGPrefixProbe caches the result of testing whether the host truly has full
-// outbound/routable permission on its IPv6 prefix or multiple discrete static public IPv6s.
+// WGPrefixProbe caches the result of testing host IPv6/IPv4 distribution capabilities:
+// - Mode "prefix": full routed IPv6 prefix (e.g. /64), public IPv6 ingress+egress
+// - Mode "static_pool": multiple discrete public IPv6s (1 reserved for host), public /128 ingress+egress
+// - Mode "nat6": single public IPv6, shared NAT66 egress-only (ULA)
+// - IPv4EgressAvailable: host has IPv4 outbound connectivity for shared NAT44 egress-only
 type WGPrefixProbe struct {
-	Prefix           string    `json:"prefix"`
-	Interface        string    `json:"interface"`
-	ProbeIP          string    `json:"probe_ip,omitempty"`
-	Passed           bool      `json:"passed"`
-	Mode             string    `json:"mode,omitempty"`               // "prefix" (default) or "static_pool"
-	ReservedHostIPv6 string    `json:"reserved_host_ipv6,omitempty"` // Default host IPv6 reserved exclusively for host
-	StaticPoolIPs    []string  `json:"static_pool_ips,omitempty"`    // Distributable discrete public IPv6s (/128)
-	Message          string    `json:"message"`
-	CheckedAt        time.Time `json:"checked_at,omitempty"`
+	Prefix              string    `json:"prefix"`
+	Interface           string    `json:"interface"`
+	ProbeIP             string    `json:"probe_ip,omitempty"`
+	Passed              bool      `json:"passed"`
+	Mode                string    `json:"mode,omitempty"`                  // "prefix", "static_pool", "nat6", or ""
+	ReservedHostIPv6    string    `json:"reserved_host_ipv6,omitempty"`    // Default host IPv6 reserved exclusively for host
+	StaticPoolIPs       []string  `json:"static_pool_ips,omitempty"`       // Distributable discrete public IPv6s (/128)
+	IPv4EgressAvailable bool      `json:"ipv4_egress_available,omitempty"` // Host can provide shared IPv4 NAT egress
+	IPv4Interface       string    `json:"ipv4_interface,omitempty"`        // Host outbound IPv4 NIC
+	IPv4OutIP           string    `json:"ipv4_out_ip,omitempty"`           // Host primary/outbound IPv4
+	Message             string    `json:"message"`
+	CheckedAt           time.Time `json:"checked_at,omitempty"`
 }
+
+// WGDistMode defines what network resource a WireGuard peer receives.
+type WGDistMode string
+
+const (
+	WGDistAuto       WGDistMode = "auto"        // Auto: public IPv6 if available (unless peer lacks IPv4), else fill missing stack via NAT egress
+	WGDistIPv6Public WGDistMode = "ipv6_public" // Public IPv6 (/64 or static pool)
+	WGDistIPv6NAT    WGDistMode = "ipv6_nat"    // Shared IPv6 NAT66 egress-only (ULA)
+	WGDistIPv4NAT    WGDistMode = "ipv4_nat"    // Shared IPv4 NAT44 egress-only (private /32)
+)
 
 // WGConnectMode defines who initiates the WireGuard UDP handshake.
 type WGConnectMode string
@@ -152,15 +168,16 @@ const (
 	WGConnectReverse WGConnectMode = "reverse"
 )
 
-// WGPeer represents a remote server receiving a distributed public IPv6 (/128 or subnet) via WireGuard.
+// WGPeer represents a remote server receiving a distributed IPv6 or NAT egress via WireGuard.
 type WGPeer struct {
 	ID                string         `json:"id"`
 	Name              string         `json:"name"`
 	Enabled           bool           `json:"enabled"`
 	Status            string         `json:"status"` // "active", "disabled", "expired", "quota_exceeded"
-	AssignedCIDR      string         `json:"assigned_cidr"`    // e.g. "2401:b60:e0da:3e::1001/128" or "2401:b60:e0da:3e:0:1::/96"
-	ClientIP          string         `json:"client_ip"`        // IP assigned on client wg interface (same as host for /128, or ::1 for subnet)
-	Priority          WGPriorityMode `json:"priority"`         // deprecated (default), preferred, inbound_only
+	DistMode          WGDistMode     `json:"dist_mode,omitempty"` // ipv6_public (default if empty), ipv6_nat, ipv4_nat
+	AssignedCIDR      string         `json:"assigned_cidr"`       // e.g. "2401:...::1001/128", "fd52:...::2/128", or "10.66.66.2/32"
+	ClientIP          string         `json:"client_ip"`           // IP assigned on client wg interface
+	Priority          WGPriorityMode `json:"priority"`            // auto, deprecated, preferred, inbound_only
 	ConnectMode       WGConnectMode  `json:"connect_mode,omitempty"`   // auto, forward, reverse
 	NegotiatedVia     string         `json:"negotiated_via,omitempty"` // forward_ipv4, forward_ipv6, reverse_ipv4
 	PeerEndpoint      string         `json:"peer_endpoint,omitempty"`  // Remote peer's public IPv4:port for reverse mode

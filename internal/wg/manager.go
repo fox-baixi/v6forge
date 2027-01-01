@@ -24,9 +24,31 @@ import (
 )
 
 const (
-	serverLinkULA      = "fd52:5061:6e65:6c00::1/64"
-	clientRouteTableID = 51820
+	serverLinkULA        = "fd52:5061:6e65:6c00::1/64"
+	serverNAT6Subnet     = "fd52:5061:6e65:6c00::/64"
+	serverNAT4Addr       = "10.66.66.1/24"
+	serverNAT4Subnet     = "10.66.66.0/24"
+	wgNATTableName       = "v6forge_wg_nat"
+	clientRouteTableID   = 51820
+	clientV4RouteTableID = 51821
+	clientV4OrigTableID  = 51822
 )
+
+// EffectiveDistMode resolves the peer's distribution mode with backward-compatible inference.
+func EffectiveDistMode(p model.WGPeer) model.WGDistMode {
+	if p.DistMode == model.WGDistIPv6Public || p.DistMode == model.WGDistIPv6NAT || p.DistMode == model.WGDistIPv4NAT {
+		return p.DistMode
+	}
+	if pref, err := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); err == nil {
+		if pref.Addr().Unmap().Is4() {
+			return model.WGDistIPv4NAT
+		}
+		if nat6Pref, pErr := netip.ParsePrefix(serverNAT6Subnet); pErr == nil && nat6Pref.Contains(pref.Addr().Unmap()) {
+			return model.WGDistIPv6NAT
+		}
+	}
+	return model.WGDistIPv6Public
+}
 
 // PeerLiveStats contains live kernel telemetry from `wg show <iface> dump`.
 type PeerLiveStats struct {
@@ -588,26 +610,41 @@ func (m *Manager) Apply() error {
 		return fmt.Errorf("应用 wg syncconf 失败: %w", err)
 	}
 
-	// Reconcile routes & NDP proxies
+	// Reconcile routes, NDP proxies, and NAT4/NAT6 egress rules
 	desiredRoutes := make(map[string]string)
 	desiredProxies := make(map[string]string)
 	var subnetProxies []string
+	var hasNAT4, hasNAT6 bool
 
 	for _, p := range cfg.Peers {
 		if !p.Enabled || p.Status != "active" || p.AssignedCIDR == "" {
 			continue
 		}
-		desiredRoutes[p.AssignedCIDR] = iface
-		if prefix, err := netip.ParsePrefix(p.AssignedCIDR); err == nil {
-			if prefix.Bits() == 128 && cfg.ParentInterface != "" {
-				desiredProxies[prefix.Addr().String()] = cfg.ParentInterface
-			} else if prefix.Bits() < 128 && cfg.ParentInterface != "" {
-				subnetProxies = append(subnetProxies, prefix.Masked().String())
+		distMode := EffectiveDistMode(p)
+		switch distMode {
+		case model.WGDistIPv4NAT:
+			hasNAT4 = true
+			// Server wg-v6 interface holds serverNAT4Addr (/24), which already routes all 10.66.66.x/32 peers.
+		case model.WGDistIPv6NAT:
+			hasNAT6 = true
+			desiredRoutes[p.AssignedCIDR] = iface
+		default:
+			desiredRoutes[p.AssignedCIDR] = iface
+			if prefix, err := netip.ParsePrefix(p.AssignedCIDR); err == nil {
+				if prefix.Bits() == 128 && cfg.ParentInterface != "" {
+					desiredProxies[prefix.Addr().String()] = cfg.ParentInterface
+				} else if prefix.Bits() < 128 && cfg.ParentInterface != "" {
+					subnetProxies = append(subnetProxies, prefix.Masked().String())
+				}
 			}
 		}
 	}
 
-	// Detach any active /128 peer IP that is currently bound on ParentInterface
+	if hasNAT4 {
+		_, _ = runCmd(3*time.Second, "ip", "-4", "addr", "replace", serverNAT4Addr, "dev", iface)
+	}
+
+	// Detach any active /128 public peer IP that is currently bound on ParentInterface
 	// (e.g. discrete static IPv6 pool mode) so kernel local-route doesn't hijack it.
 	// Never detach the reserved default host IPv6.
 	reservedHostIP := strings.TrimSpace(cfg.PrefixProbe.ReservedHostIPv6)
@@ -661,15 +698,26 @@ func (m *Manager) Apply() error {
 	}
 
 	// Manage ndppd if subnet prefixes (< /128) are delegated
-	var warnMsg string
+	var warns []string
 	if len(subnetProxies) > 0 && cfg.ParentInterface != "" {
 		if err := m.syncNDPPDLocked(cfg.ParentInterface, subnetProxies); err != nil {
-			warnMsg = err.Error()
+			warns = append(warns, err.Error())
 		}
 	} else {
 		m.stopNDPPDLocked()
 	}
 
+	// Manage isolated nftables NAT masquerade for NAT4 / NAT6 shared egress peers
+	v4OutIface := strings.TrimSpace(cfg.PrefixProbe.IPv4Interface)
+	if v4OutIface == "" {
+		v4OutIface = cfg.ParentInterface
+	}
+	v6OutIface := strings.TrimSpace(cfg.ParentInterface)
+	if err := m.syncWGNATLocked(iface, v4OutIface, v6OutIface, hasNAT4, hasNAT6); err != nil {
+		warns = append(warns, err.Error())
+	}
+
+	warnMsg := strings.Join(warns, " | ")
 	m.lastError = warnMsg
 	if warnMsg != "" {
 		return errors.New(warnMsg)
@@ -690,6 +738,7 @@ func (m *Manager) teardownLocked(cfg model.WGConfig) {
 	if runtime.GOOS != "linux" {
 		return
 	}
+	m.flushWGNATLocked()
 	for ipStr, dev := range m.activeProxies {
 		_, _ = runCmd(3*time.Second, "ip", "-6", "neigh", "del", "proxy", ipStr, "dev", dev)
 	}
@@ -745,6 +794,70 @@ func restoreHostStaticIPv6(info detachedHostAddr) {
 	}
 	if _, err := runCmd(3*time.Second, "ip", "-6", "addr", "replace", info.CIDR, "dev", info.Iface, "nodad", "preferred_lft", "0"); err != nil {
 		_, _ = runCmd(3*time.Second, "ip", "-6", "addr", "replace", info.CIDR, "dev", info.Iface, "preferred_lft", "0")
+	}
+}
+
+// BuildWGNATScript generates an isolated nftables script for WireGuard shared NAT44/NAT66 egress.
+func BuildWGNATScript(wgIface, v4OutIface, v6OutIface string, enableNAT4, enableNAT6 bool) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("table inet %s\n", wgNATTableName))
+	b.WriteString(fmt.Sprintf("delete table inet %s\n", wgNATTableName))
+	if !enableNAT4 && !enableNAT6 {
+		return b.String()
+	}
+	b.WriteString(fmt.Sprintf("table inet %s {\n", wgNATTableName))
+	b.WriteString("    chain forward {\n")
+	b.WriteString("        type filter hook forward priority -10; policy accept;\n")
+	b.WriteString(fmt.Sprintf("        iifname %q accept\n", wgIface))
+	b.WriteString(fmt.Sprintf("        oifname %q ct state established,related accept\n", wgIface))
+	b.WriteString("    }\n")
+	b.WriteString("    chain postrouting {\n")
+	b.WriteString("        type nat hook postrouting priority 100; policy accept;\n")
+	if enableNAT4 {
+		if v4OutIface != "" {
+			b.WriteString(fmt.Sprintf("        ip saddr %s oifname %q masquerade\n", serverNAT4Subnet, v4OutIface))
+		} else {
+			b.WriteString(fmt.Sprintf("        ip saddr %s oifname != %q masquerade\n", serverNAT4Subnet, wgIface))
+		}
+	}
+	if enableNAT6 {
+		if v6OutIface != "" {
+			b.WriteString(fmt.Sprintf("        ip6 saddr %s oifname %q masquerade\n", serverNAT6Subnet, v6OutIface))
+		} else {
+			b.WriteString(fmt.Sprintf("        ip6 saddr %s oifname != %q masquerade\n", serverNAT6Subnet, wgIface))
+		}
+	}
+	b.WriteString("    }\n")
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func (m *Manager) syncWGNATLocked(wgIface, v4OutIface, v6OutIface string, enableNAT4, enableNAT6 bool) error {
+	if !enableNAT4 && !enableNAT6 {
+		m.flushWGNATLocked()
+		return nil
+	}
+	nftBin, ok := findTool("nft")
+	if !ok {
+		return errors.New("已启用共享出口 (NAT4/NAT6)，但本机未安装 nftables，请前往「系统设置 → 软件管理」安装")
+	}
+	script := BuildWGNATScript(wgIface, v4OutIface, v6OutIface, enableNAT4, enableNAT6)
+	scriptPath := filepath.Join(m.dataDir, "wg-nat.nft")
+	if err := os.MkdirAll(m.dataDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
+		return err
+	}
+	if out, err := runCmd(5*time.Second, nftBin, "-f", scriptPath); err != nil {
+		return fmt.Errorf("应用 WireGuard NAT 规则失败: %v (%s)", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func (m *Manager) flushWGNATLocked() {
+	if nftBin, ok := findTool("nft"); ok {
+		_, _ = runCmd(3*time.Second, nftBin, "delete", "table", "inet", wgNATTableName)
 	}
 }
 
@@ -1292,9 +1405,51 @@ func AllocatePeerFromPool(poolIPs []string, excludeIPs []string, existingPeers [
 	return netip.PrefixFrom(chosen, 128).String(), chosen.String(), nil
 }
 
-// BuildClientConfig renders a complete client `wg-v6.conf` that ONLY routes IPv6
-// and applies the chosen priority mode (deprecated / preferred / inbound_only)
-// and connection direction (forward or reverse).
+// AllocateNAT4IP allocates a private /32 IPv4 inside serverNAT4Subnet (10.66.66.2..254)
+// for shared IPv4 NAT44 egress peers.
+func AllocateNAT4IP(existingPeers []model.WGPeer) (assignedCIDR, clientIP string, err error) {
+	used := make(map[string]struct{}, len(existingPeers)+2)
+	used["10.66.66.0"] = struct{}{}
+	used["10.66.66.1"] = struct{}{}
+	used["10.66.66.255"] = struct{}{}
+	for _, p := range existingPeers {
+		if pref, pErr := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); pErr == nil && pref.Addr().Unmap().Is4() {
+			used[pref.Addr().Unmap().String()] = struct{}{}
+		}
+	}
+	for host := 2; host <= 254; host++ {
+		ipStr := fmt.Sprintf("10.66.66.%d", host)
+		if _, taken := used[ipStr]; !taken {
+			return ipStr + "/32", ipStr, nil
+		}
+	}
+	return "", "", errors.New("IPv4 共享出口私网地址池 (10.66.66.0/24) 已满")
+}
+
+// AllocateNAT6IP allocates a private ULA /128 inside serverNAT6Subnet (fd52:5061:6e65:6c00::2..ffff)
+// for shared IPv6 NAT66 egress peers when the host only has 1 public IPv6.
+func AllocateNAT6IP(existingPeers []model.WGPeer) (assignedCIDR, clientIP string, err error) {
+	base := netip.MustParsePrefix(serverNAT6Subnet).Addr()
+	baseInt := ipv6ToBigInt(base)
+	used := make(map[string]struct{}, len(existingPeers)+2)
+	used[base.String()] = struct{}{}
+	used[bigIntToIPv6(new(big.Int).Add(baseInt, big.NewInt(1))).String()] = struct{}{}
+	for _, p := range existingPeers {
+		if pref, pErr := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); pErr == nil && pref.Addr().Unmap().Is6() {
+			used[pref.Addr().Unmap().String()] = struct{}{}
+		}
+	}
+	for host := int64(2); host <= 65535; host++ {
+		ip := bigIntToIPv6(new(big.Int).Add(baseInt, big.NewInt(host)))
+		ipStr := ip.String()
+		if _, taken := used[ipStr]; !taken {
+			return ipStr + "/128", ipStr, nil
+		}
+	}
+	return "", "", errors.New("IPv6 共享出口 ULA 地址池已满")
+}
+
+// BuildClientConfig renders a complete client `wg-v6.conf` for IPv6 (public/NAT6) or IPv4 NAT egress.
 func BuildClientConfig(cfg model.WGConfig, peer model.WGPeer, overridePrivateKey string) (string, error) {
 	return BuildClientConfigWithEndpoint(cfg, peer, overridePrivateKey, "", false)
 }
@@ -1342,16 +1497,38 @@ func BuildClientConfigWithEndpoint(cfg model.WGConfig, peer model.WGPeer, overri
 		prio = model.WGPriorityAuto
 	}
 
-	// If connecting over IPv6 endpoint, pin a host /128 route via native gateway to prevent routing loops.
-	var outerIPv6Host string
-	if !isReverse {
-		epHost := extractEndpointHost(endpoint)
-		if a, err := netip.ParseAddr(epHost); err == nil && a.Unmap().Is6() {
-			outerIPv6Host = a.Unmap().String()
+	distMode := EffectiveDistMode(peer)
+	isIPv4NAT := distMode == model.WGDistIPv4NAT
+
+	var postUp, preDown, allowedIPs, stackLabel string
+	if isIPv4NAT {
+		var outerIPv4Host string
+		if !isReverse {
+			epHost := extractEndpointHost(endpoint)
+			if a, err := netip.ParseAddr(epHost); err == nil && a.Unmap().Is4() {
+				outerIPv4Host = a.Unmap().String()
+			}
+		}
+		postUp, preDown = buildClientIPv4NATHooks(assignedPrefix.String(), prio, outerIPv4Host)
+		allowedIPs = "0.0.0.0/0"
+		stackLabel = "IPv4-Egress-Only (NAT4)"
+	} else {
+		// If connecting over IPv6 endpoint, pin a host /128 route via native gateway to prevent routing loops.
+		var outerIPv6Host string
+		if !isReverse {
+			epHost := extractEndpointHost(endpoint)
+			if a, err := netip.ParseAddr(epHost); err == nil && a.Unmap().Is6() {
+				outerIPv6Host = a.Unmap().String()
+			}
+		}
+		postUp, preDown = buildClientRoutingHooks(addrWithMask, assignedPrefix.String(), prio, outerIPv6Host)
+		allowedIPs = "::/0"
+		if distMode == model.WGDistIPv6NAT {
+			stackLabel = "IPv6-Egress-Only (NAT6)"
+		} else {
+			stackLabel = "IPv6-Only"
 		}
 	}
-
-	postUp, preDown := buildClientRoutingHooks(addrWithMask, assignedPrefix.String(), prio, outerIPv6Host)
 
 	modeDesc := "forward (对端连本机)"
 	if isReverse {
@@ -1359,8 +1536,8 @@ func BuildClientConfigWithEndpoint(cfg model.WGConfig, peer model.WGPeer, overri
 	}
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("# V6Forge IPv6 WireGuard Peer: %s\n", peer.Name))
-	b.WriteString(fmt.Sprintf("# Assigned IPv6: %s | Priority: %s | Mode: %s | IPv6-Only\n", peer.AssignedCIDR, prio, modeDesc))
+	b.WriteString(fmt.Sprintf("# V6Forge WireGuard Peer: %s\n", peer.Name))
+	b.WriteString(fmt.Sprintf("# Assigned: %s | Priority: %s | Mode: %s | %s\n", peer.AssignedCIDR, prio, modeDesc, stackLabel))
 	b.WriteString("[Interface]\n")
 	b.WriteString(fmt.Sprintf("PrivateKey = %s\n", priv))
 	b.WriteString(fmt.Sprintf("Address = %s\n", addrWithMask))
@@ -1383,11 +1560,44 @@ func BuildClientConfigWithEndpoint(cfg model.WGConfig, peer model.WGPeer, overri
 	if !isReverse {
 		b.WriteString(fmt.Sprintf("Endpoint = %s\n", endpoint))
 	}
-	b.WriteString("AllowedIPs = ::/0\n")
+	b.WriteString(fmt.Sprintf("AllowedIPs = %s\n", allowedIPs))
 	if !isReverse {
 		b.WriteString("PersistentKeepalive = 25\n")
 	}
 	return b.String(), nil
+}
+
+func buildClientIPv4NATHooks(assignedCIDR string, prio model.WGPriorityMode, outerIPv4Host string) (postUp, preDown string) {
+	tbl := clientV4RouteTableID
+	origTbl := clientV4OrigTableID
+	var pinUp, pinDown string
+	if outerIPv4Host != "" {
+		pinUp = fmt.Sprintf(
+			`ORIG=$(ip -4 route get %s 2>/dev/null | head -n1); DEV=$(echo "$ORIG" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1);exit}}'); GW=$(echo "$ORIG" | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1);exit}}'); [ -n "$DEV" ] && [ "$DEV" != "%%i" ] && { [ -n "$GW" ] && ip -4 route replace %s/32 via "$GW" dev "$DEV" || ip -4 route replace %s/32 dev "$DEV"; } || true; `,
+			outerIPv4Host, outerIPv4Host, outerIPv4Host,
+		)
+		pinDown = fmt.Sprintf("ip -4 route del %s/32 2>/dev/null || true; ", outerIPv4Host)
+	}
+	// Preserve original IPv4 inbound reply routing in origTbl so SSH/services on existing IPv4 never drop.
+	keepOrigUp := fmt.Sprintf(
+		`ORIG4=$(ip -4 route get 1.1.1.1 2>/dev/null | head -n1); ODEV=$(echo "$ORIG4" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1);exit}}'); OGW=$(echo "$ORIG4" | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1);exit}}'); OSRC=$(echo "$ORIG4" | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1);exit}}'); if [ -n "$ODEV" ] && [ "$ODEV" != "%%i" ] && [ -n "$OSRC" ]; then [ -n "$OGW" ] && ip -4 route replace default via "$OGW" dev "$ODEV" table %d || ip -4 route replace default dev "$ODEV" table %d; ip -4 rule del from "$OSRC"/32 lookup %d 2>/dev/null || true; ip -4 rule add from "$OSRC"/32 lookup %d priority 900; fi; `,
+		origTbl, origTbl, origTbl, origTbl,
+	)
+	keepOrigDown := fmt.Sprintf("ip -4 rule del priority 900 lookup %d 2>/dev/null || true; ip -4 route flush table %d 2>/dev/null || true; ", origTbl, origTbl)
+
+	metric := 50
+	if prio == model.WGPriorityDeprecated {
+		metric = 2048
+	}
+	postUp = fmt.Sprintf(
+		"%s%sip -4 route replace default dev %%i table %d; ip -4 rule del from %s lookup %d 2>/dev/null || true; ip -4 rule add from %s lookup %d priority 1000; ip -4 route replace default dev %%i metric %d",
+		pinUp, keepOrigUp, tbl, assignedCIDR, tbl, assignedCIDR, tbl, metric,
+	)
+	preDown = fmt.Sprintf(
+		"%s%sip -4 rule del from %s lookup %d 2>/dev/null || true; ip -4 route del default dev %%i table %d 2>/dev/null || true; ip -4 route del default dev %%i metric 50 2>/dev/null || true; ip -4 route del default dev %%i metric 2048 2>/dev/null || true",
+		pinDown, keepOrigDown, assignedCIDR, tbl, tbl,
+	)
+	return postUp, preDown
 }
 
 func buildClientRoutingHooks(addrWithMask, assignedCIDR string, prio model.WGPriorityMode, outerIPv6Host string) (postUp, preDown string) {
@@ -1723,13 +1933,23 @@ has_native_ipv6() {
   ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1
 }
 
+has_native_ipv4() {
+  ip -4 route get 1.1.1.1 >/dev/null 2>&1
+}
+
 HAS_NATIVE_V6=0
 if has_native_ipv6; then HAS_NATIVE_V6=1; fi
+HAS_NATIVE_V4=0
+if has_native_ipv4; then HAS_NATIVE_V4=1; fi
+HAS_V4_JSON="false"
+[[ "${HAS_NATIVE_V4}" -eq 1 ]] && HAS_V4_JSON="true"
+HAS_V6_JSON="false"
+[[ "${HAS_NATIVE_V6}" -eq 1 ]] && HAS_V6_JSON="true"
 MY_PUB_V4="$(detect_public_ipv4)"
 
-echo "[3/4] 向面板控制面 (${PANEL_URL}) 申请 IPv6 与协商参数..."
-PAYLOAD="$(printf '{"token":"%%s","name":"%%s","public_key":"%%s","priority":"%%s","prefix_len":%%d,"connect_mode":"%%s","peer_port":%%d,"traffic_limit_gb":%%s,"format":"negotiate"}' \
-  "${AUTH_TOKEN}" "${REQ_NAME}" "${PUB_KEY}" "${REQ_PRIORITY}" "${REQ_PREFIX}" "${REQ_MODE}" "${PEER_PORT}" "${REQ_TRAFFIC_LIMIT_GB}")"
+echo "[3/4] 向面板控制面 (${PANEL_URL}) 申请地址与协商参数..."
+PAYLOAD="$(printf '{"token":"%%s","name":"%%s","public_key":"%%s","priority":"%%s","prefix_len":%%d,"connect_mode":"%%s","peer_port":%%d,"traffic_limit_gb":%%s,"has_ipv4":%%s,"has_ipv6":%%s,"format":"negotiate"}' \
+  "${AUTH_TOKEN}" "${REQ_NAME}" "${PUB_KEY}" "${REQ_PRIORITY}" "${REQ_PREFIX}" "${REQ_MODE}" "${PEER_PORT}" "${REQ_TRAFFIC_LIMIT_GB}" "${HAS_V4_JSON}" "${HAS_V6_JSON}")"
 
 RESP_FILE="$(mktemp)"
 trap 'rm -f "${RESP_FILE}"' EXIT
@@ -1751,6 +1971,7 @@ get_kv() {
 
 ASSIGNED_CIDR="$(get_kv ASSIGNED_CIDR)"
 ADDR_WITH_MASK="$(get_kv ADDR_WITH_MASK)"
+DIST_MODE="$(get_kv DIST_MODE)"
 SERVER_PUBKEY="$(get_kv SERVER_PUBKEY)"
 PSK="$(get_kv PSK)"
 MTU_VAL="$(get_kv MTU)"
@@ -1764,9 +1985,12 @@ NEG_MODE="$(get_kv CONNECT_MODE)"
 [[ -z "${MTU_VAL}" ]] && MTU_VAL="1420"
 [[ -z "${PRIO_MODE}" ]] && PRIO_MODE="auto"
 [[ -z "${NEG_MODE}" ]] && NEG_MODE="${REQ_MODE}"
+[[ -z "${DIST_MODE}" ]] && DIST_MODE="ipv6_public"
 
 PRIO_DESC="${PRIO_MODE}"
-if [[ "${PRIO_MODE}" == "auto" ]]; then
+if [[ "${DIST_MODE}" == "ipv4_nat" ]]; then
+  PRIO_DESC="IPv4 共享出口 (NAT4)"
+elif [[ "${PRIO_MODE}" == "auto" ]]; then
   if [[ "${HAS_NATIVE_V6}" -eq 1 ]]; then
     PRIO_DESC="auto (检测到原生 IPv6 → deprecated 只入/兜底出)"
   else
@@ -1778,30 +2002,50 @@ write_wg_conf() {
   local mode="$1"      # forward | reverse
   local ep="$2"        # endpoint for forward mode
   local pin_v6="$3"    # outer server ipv6 to pin (for forward_ipv6)
-  local pin_up="" pin_down=""
-  if [[ -n "${pin_v6}" ]]; then
-    pin_up="ORIG=\$(ip -6 route get ${pin_v6} 2>/dev/null | head -n1); DEV=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1);exit}}'); GW=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"via\"){print \$(i+1);exit}}'); [ -n \"\$DEV\" ] && [ \"\$DEV\" != \"%%i\" ] && { [ -n \"\$GW\" ] && ip -6 route replace ${pin_v6}/128 via \"\$GW\" dev \"\$DEV\" || ip -6 route replace ${pin_v6}/128 dev \"\$DEV\"; } || true; "
-    pin_down="ip -6 route del ${pin_v6}/128 2>/dev/null || true; "
-  fi
+  local post_up="" pre_down="" allowed_ips="::/0" stack_label="IPv6-Only"
 
-  local post_up="" pre_down=""
-  if [[ "${PRIO_MODE}" == "auto" ]]; then
-    post_up="${pin_up}ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; if ip -6 route show default 2>/dev/null | grep -vq \"dev %%i\"; then ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i metric 2048; else ip -6 route replace default dev %%i metric 50; fi"
-    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 50 2>/dev/null || true; ip -6 route del default dev %%i metric 2048 2>/dev/null || true"
-  elif [[ "${PRIO_MODE}" == "preferred" ]]; then
-    post_up="${pin_up}ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; ip -6 route replace default dev %%i metric 50"
-    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 50 2>/dev/null || true"
-  elif [[ "${PRIO_MODE}" == "inbound_only" ]]; then
-    post_up="${pin_up}ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000"
-    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true"
+  if [[ "${DIST_MODE}" == "ipv4_nat" ]]; then
+    allowed_ips="0.0.0.0/0"
+    stack_label="IPv4-Egress-Only (NAT4)"
+    local pin_v4="" pin_up="" pin_down=""
+    if [[ "${mode}" == "forward" && -n "${ep}" && "${ep}" != \[* ]]; then
+      pin_v4="${ep%%:*}"
+    fi
+    if [[ -n "${pin_v4}" && "${pin_v4}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+      pin_up="ORIG=\$(ip -4 route get ${pin_v4} 2>/dev/null | head -n1); DEV=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1);exit}}'); GW=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"via\"){print \$(i+1);exit}}'); [ -n \"\$DEV\" ] && [ \"\$DEV\" != \"%%i\" ] && { [ -n \"\$GW\" ] && ip -4 route replace ${pin_v4}/32 via \"\$GW\" dev \"\$DEV\" || ip -4 route replace ${pin_v4}/32 dev \"\$DEV\"; } || true; "
+      pin_down="ip -4 route del ${pin_v4}/32 2>/dev/null || true; "
+    fi
+    local keep_orig_up="ORIG4=\$(ip -4 route get 1.1.1.1 2>/dev/null | head -n1); ODEV=\$(echo \"\$ORIG4\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1);exit}}'); OGW=\$(echo \"\$ORIG4\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"via\"){print \$(i+1);exit}}'); OSRC=\$(echo \"\$ORIG4\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"src\"){print \$(i+1);exit}}'); if [ -n \"\$ODEV\" ] && [ \"\$ODEV\" != \"%%i\" ] && [ -n \"\$OSRC\" ]; then [ -n \"\$OGW\" ] && ip -4 route replace default via \"\$OGW\" dev \"\$ODEV\" table 51822 || ip -4 route replace default dev \"\$ODEV\" table 51822; ip -4 rule del from \"\$OSRC\"/32 lookup 51822 2>/dev/null || true; ip -4 rule add from \"\$OSRC\"/32 lookup 51822 priority 900; fi; "
+    local keep_orig_down="ip -4 rule del priority 900 lookup 51822 2>/dev/null || true; ip -4 route flush table 51822 2>/dev/null || true; "
+    local v4_metric=50
+    [[ "${PRIO_MODE}" == "deprecated" ]] && v4_metric=2048
+    post_up="${pin_up}${keep_orig_up}ip -4 route replace default dev %%i table 51821; ip -4 rule del from ${ASSIGNED_CIDR} lookup 51821 2>/dev/null || true; ip -4 rule add from ${ASSIGNED_CIDR} lookup 51821 priority 1000; ip -4 route replace default dev %%i metric ${v4_metric}"
+    pre_down="${pin_down}${keep_orig_down}ip -4 rule del from ${ASSIGNED_CIDR} lookup 51821 2>/dev/null || true; ip -4 route del default dev %%i table 51821 2>/dev/null || true; ip -4 route del default dev %%i metric 50 2>/dev/null || true; ip -4 route del default dev %%i metric 2048 2>/dev/null || true"
   else
-    post_up="${pin_up}ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; ip -6 route replace default dev %%i metric 2048"
-    pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 2048 2>/dev/null || true"
+    [[ "${DIST_MODE}" == "ipv6_nat" ]] && stack_label="IPv6-Egress-Only (NAT6)"
+    local pin_up="" pin_down=""
+    if [[ -n "${pin_v6}" ]]; then
+      pin_up="ORIG=\$(ip -6 route get ${pin_v6} 2>/dev/null | head -n1); DEV=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1);exit}}'); GW=\$(echo \"\$ORIG\" | awk '{for(i=1;i<=NF;i++) if(\$i==\"via\"){print \$(i+1);exit}}'); [ -n \"\$DEV\" ] && [ \"\$DEV\" != \"%%i\" ] && { [ -n \"\$GW\" ] && ip -6 route replace ${pin_v6}/128 via \"\$GW\" dev \"\$DEV\" || ip -6 route replace ${pin_v6}/128 dev \"\$DEV\"; } || true; "
+      pin_down="ip -6 route del ${pin_v6}/128 2>/dev/null || true; "
+    fi
+    if [[ "${PRIO_MODE}" == "auto" ]]; then
+      post_up="${pin_up}ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; if ip -6 route show default 2>/dev/null | grep -vq \"dev %%i\"; then ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i metric 2048; else ip -6 route replace default dev %%i metric 50; fi"
+      pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 50 2>/dev/null || true; ip -6 route del default dev %%i metric 2048 2>/dev/null || true"
+    elif [[ "${PRIO_MODE}" == "preferred" ]]; then
+      post_up="${pin_up}ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; ip -6 route replace default dev %%i metric 50"
+      pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 50 2>/dev/null || true"
+    elif [[ "${PRIO_MODE}" == "inbound_only" ]]; then
+      post_up="${pin_up}ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000"
+      pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true"
+    else
+      post_up="${pin_up}ip -6 addr change ${ADDR_WITH_MASK} dev %%i preferred_lft 0; ip -6 route replace default dev %%i table 51820; ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 rule add from ${ASSIGNED_CIDR} lookup 51820 priority 1000; ip -6 route replace default dev %%i metric 2048"
+      pre_down="${pin_down}ip -6 rule del from ${ASSIGNED_CIDR} lookup 51820 2>/dev/null || true; ip -6 route del default dev %%i table 51820 2>/dev/null || true; ip -6 route del default dev %%i metric 2048 2>/dev/null || true"
+    fi
   fi
 
   {
-    echo "# V6Forge IPv6 WireGuard Peer: ${REQ_NAME}"
-    echo "# Assigned IPv6: ${ASSIGNED_CIDR} | Priority: ${PRIO_MODE} | Mode: ${mode} | IPv6-Only"
+    echo "# V6Forge WireGuard Peer: ${REQ_NAME}"
+    echo "# Assigned: ${ASSIGNED_CIDR} | Priority: ${PRIO_MODE} | Mode: ${mode} | ${stack_label}"
     echo "[Interface]"
     echo "PrivateKey = ${PRIV_KEY}"
     echo "Address = ${ADDR_WITH_MASK}"
@@ -1821,7 +2065,7 @@ write_wg_conf() {
     if [[ "${mode}" == "forward" ]]; then
       echo "Endpoint = ${ep}"
     fi
-    echo "AllowedIPs = ::/0"
+    echo "AllowedIPs = ${allowed_ips}"
     if [[ "${mode}" == "forward" ]]; then
       echo "PersistentKeepalive = 25"
     fi

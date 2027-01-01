@@ -246,7 +246,7 @@
         <div id="wg-gate-box" class="wg-status-strip">
           <div id="wg-status-badges" class="wg-status-left"></div>
           <div class="actions">
-            <button type="button" id="btn-wg-probe" class="btn btn-primary btn-sm">检测 IPv6 权限</button>
+            <button type="button" id="btn-wg-probe" class="btn btn-primary btn-sm">检测网络权限</button>
             <button type="button" id="btn-wg-prune" class="btn btn-ghost btn-sm">清理已废弃</button>
           </div>
         </div>
@@ -402,6 +402,14 @@
         <div class="field">
           <label>节点名称</label>
           <input id="wg-peer-name" type="text" placeholder="例如 hk-server-1" required />
+        </div>
+        <div class="field">
+          <label>分发模式</label>
+          <select id="wg-peer-dist-mode">
+            <option value="auto">自动（有网段给网段，否则补缺）</option>
+            <option value="ipv6_public">IPv6</option>
+            <option value="ipv4_nat">IPv4 出口 (NAT4)</option>
+          </select>
         </div>
         <div class="field">
           <label>分发规模</label>

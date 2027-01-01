@@ -1334,5 +1334,49 @@ func TestWGAndForwardingMutualExclusionAndReuse(t *testing.T) {
 	}
 }
 
+func TestResolvePeerDistModeRules(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+
+	// Case 1: Host has /64 prefix + IPv4 egress.
+	prefixHost := model.WGConfig{
+		ParentCIDR: "2401:b60:e0da:3e::/64",
+		PrefixProbe: model.WGPrefixProbe{
+			Passed:              true,
+			Mode:                "prefix",
+			IPv4EgressAvailable: true,
+		},
+	}
+	// Pure IPv4 peer -> gets public IPv6 (no extra NAT egress).
+	if m, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(true), boolPtr(false)); err != nil || m != model.WGDistIPv6Public {
+		t.Fatalf("expected ipv6_public for pure-v4 peer on /64 host, got %q (%v)", m, err)
+	}
+	// Dual-stack peer -> gets public IPv6.
+	if m, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(true), boolPtr(true)); err != nil || m != model.WGDistIPv6Public {
+		t.Fatalf("expected ipv6_public for dual-stack peer on /64 host, got %q (%v)", m, err)
+	}
+	// Pure IPv6 peer (lacks IPv4) -> gets ipv4_nat without consuming host IPv6.
+	if m, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(false), boolPtr(true)); err != nil || m != model.WGDistIPv4NAT {
+		t.Fatalf("expected ipv4_nat for pure-v6 peer, got %q (%v)", m, err)
+	}
+
+	// Case 2: Host has only single IPv6 (nat6) + IPv4 egress (no /64, no static pool).
+	natHost := model.WGConfig{
+		PrefixProbe: model.WGPrefixProbe{
+			Passed:              true,
+			Mode:                "nat6",
+			ReservedHostIPv6:    "2001:db8:5::1",
+			IPv4EgressAvailable: true,
+		},
+	}
+	// Pure IPv4 peer (missing v6) -> gets ipv6_nat.
+	if m, err := resolvePeerDistMode(natHost, model.WGDistAuto, boolPtr(true), boolPtr(false)); err != nil || m != model.WGDistIPv6NAT {
+		t.Fatalf("expected ipv6_nat for pure-v4 peer on single-v6 host, got %q (%v)", m, err)
+	}
+	// Pure IPv6 peer (missing v4) -> gets ipv4_nat.
+	if m, err := resolvePeerDistMode(natHost, model.WGDistAuto, boolPtr(false), boolPtr(true)); err != nil || m != model.WGDistIPv4NAT {
+		t.Fatalf("expected ipv4_nat for pure-v6 peer on nat host, got %q (%v)", m, err)
+	}
+}
+
 
 
