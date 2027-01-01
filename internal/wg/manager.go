@@ -629,6 +629,9 @@ func (m *Manager) Apply() error {
 			hasNAT6 = true
 			desiredRoutes[p.AssignedCIDR] = iface
 		default:
+			if strings.TrimSpace(p.NAT4CIDR) != "" {
+				hasNAT4 = true
+			}
 			desiredRoutes[p.AssignedCIDR] = iface
 			if prefix, err := netip.ParsePrefix(p.AssignedCIDR); err == nil {
 				if prefix.Bits() == 128 && cfg.ParentInterface != "" {
@@ -1072,7 +1075,11 @@ func BuildServerWGConfig(cfg model.WGConfig) string {
 			b.WriteString(fmt.Sprintf("Endpoint = %s\n", FormatEndpoint(ep, port)))
 			b.WriteString("PersistentKeepalive = 25\n")
 		}
-		b.WriteString(fmt.Sprintf("AllowedIPs = %s\n", p.AssignedCIDR))
+		allowed := p.AssignedCIDR
+		if nat4 := strings.TrimSpace(p.NAT4CIDR); nat4 != "" {
+			allowed += ", " + nat4
+		}
+		b.WriteString(fmt.Sprintf("AllowedIPs = %s\n", allowed))
 	}
 	return b.String()
 }
@@ -1413,8 +1420,10 @@ func AllocateNAT4IP(existingPeers []model.WGPeer) (assignedCIDR, clientIP string
 	used["10.66.66.1"] = struct{}{}
 	used["10.66.66.255"] = struct{}{}
 	for _, p := range existingPeers {
-		if pref, pErr := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); pErr == nil && pref.Addr().Unmap().Is4() {
-			used[pref.Addr().Unmap().String()] = struct{}{}
+		for _, raw := range []string{p.AssignedCIDR, p.NAT4CIDR} {
+			if pref, pErr := netip.ParsePrefix(strings.TrimSpace(raw)); pErr == nil && pref.Addr().Unmap().Is4() {
+				used[pref.Addr().Unmap().String()] = struct{}{}
+			}
 		}
 	}
 	for host := 2; host <= 254; host++ {
@@ -1527,6 +1536,21 @@ func BuildClientConfigWithEndpoint(cfg model.WGConfig, peer model.WGPeer, overri
 			stackLabel = "IPv6-Egress-Only (NAT6)"
 		} else {
 			stackLabel = "IPv6-Only"
+		}
+		if nat4CIDR := strings.TrimSpace(peer.NAT4CIDR); nat4CIDR != "" {
+			var outerIPv4Host string
+			if !isReverse {
+				epHost := extractEndpointHost(endpoint)
+				if a, err := netip.ParseAddr(epHost); err == nil && a.Unmap().Is4() {
+					outerIPv4Host = a.Unmap().String()
+				}
+			}
+			v4Up, v4Down := buildClientIPv4NATHooks(nat4CIDR, prio, outerIPv4Host)
+			addrWithMask = addrWithMask + ", " + nat4CIDR
+			allowedIPs = "::/0, 0.0.0.0/0"
+			postUp = postUp + "; " + v4Up
+			preDown = preDown + "; " + v4Down
+			stackLabel = "IPv6 + IPv4-Egress (NAT4)"
 		}
 	}
 
@@ -1972,6 +1996,7 @@ get_kv() {
 ASSIGNED_CIDR="$(get_kv ASSIGNED_CIDR)"
 ADDR_WITH_MASK="$(get_kv ADDR_WITH_MASK)"
 DIST_MODE="$(get_kv DIST_MODE)"
+NAT4_CIDR="$(get_kv NAT4_CIDR)"
 SERVER_PUBKEY="$(get_kv SERVER_PUBKEY)"
 PSK="$(get_kv PSK)"
 MTU_VAL="$(get_kv MTU)"
@@ -2043,12 +2068,25 @@ write_wg_conf() {
     fi
   fi
 
+  local iface_addr="${ADDR_WITH_MASK}"
+  if [[ "${DIST_MODE}" != "ipv4_nat" && -n "${NAT4_CIDR}" ]]; then
+    iface_addr="${ADDR_WITH_MASK}, ${NAT4_CIDR}"
+    allowed_ips="::/0, 0.0.0.0/0"
+    stack_label="IPv6 + IPv4-Egress (NAT4)"
+    local v4_metric=50
+    [[ "${PRIO_MODE}" == "deprecated" ]] && v4_metric=2048
+    local v4_up="ip -4 route replace default dev %%i table 51821; ip -4 rule del from ${NAT4_CIDR} lookup 51821 2>/dev/null || true; ip -4 rule add from ${NAT4_CIDR} lookup 51821 priority 1000; ip -4 route replace default dev %%i metric ${v4_metric}"
+    local v4_down="ip -4 rule del from ${NAT4_CIDR} lookup 51821 2>/dev/null || true; ip -4 route del default dev %%i table 51821 2>/dev/null || true; ip -4 route del default dev %%i metric 50 2>/dev/null || true; ip -4 route del default dev %%i metric 2048 2>/dev/null || true"
+    post_up="${post_up}; ${v4_up}"
+    pre_down="${pre_down}; ${v4_down}"
+  fi
+
   {
     echo "# V6Forge WireGuard Peer: ${REQ_NAME}"
     echo "# Assigned: ${ASSIGNED_CIDR} | Priority: ${PRIO_MODE} | Mode: ${mode} | ${stack_label}"
     echo "[Interface]"
     echo "PrivateKey = ${PRIV_KEY}"
-    echo "Address = ${ADDR_WITH_MASK}"
+    echo "Address = ${iface_addr}"
     if [[ "${mode}" == "reverse" ]]; then
       echo "ListenPort = ${PEER_PORT}"
     fi

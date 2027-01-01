@@ -1346,17 +1346,17 @@ func TestResolvePeerDistModeRules(t *testing.T) {
 			IPv4EgressAvailable: true,
 		},
 	}
-	// Pure IPv4 peer -> gets public IPv6 (no extra NAT egress).
-	if m, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(true), boolPtr(false)); err != nil || m != model.WGDistIPv6Public {
-		t.Fatalf("expected ipv6_public for pure-v4 peer on /64 host, got %q (%v)", m, err)
+	// Pure IPv4 peer -> gets public IPv6 only (already has IPv4).
+	if m, withV4, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(true), boolPtr(false)); err != nil || m != model.WGDistIPv6Public || withV4 {
+		t.Fatalf("expected ipv6_public (withV4=false) for pure-v4 peer on /64 host, got %q withV4=%v (%v)", m, withV4, err)
 	}
-	// Dual-stack peer -> gets public IPv6.
-	if m, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(true), boolPtr(true)); err != nil || m != model.WGDistIPv6Public {
-		t.Fatalf("expected ipv6_public for dual-stack peer on /64 host, got %q (%v)", m, err)
+	// Dual-stack (NAT v4 + v6) peer -> gets public IPv6 only (already has IPv4).
+	if m, withV4, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(true), boolPtr(true)); err != nil || m != model.WGDistIPv6Public || withV4 {
+		t.Fatalf("expected ipv6_public (withV4=false) for dual-stack peer on /64 host, got %q withV4=%v (%v)", m, withV4, err)
 	}
-	// Pure IPv6 peer (lacks IPv4) -> gets ipv4_nat without consuming host IPv6.
-	if m, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(false), boolPtr(true)); err != nil || m != model.WGDistIPv4NAT {
-		t.Fatalf("expected ipv4_nat for pure-v6 peer, got %q (%v)", m, err)
+	// Pure IPv6 peer (lacks IPv4) -> ALWAYS gets public IPv6 AND also gets NAT4 IPv4 egress.
+	if m, withV4, err := resolvePeerDistMode(prefixHost, model.WGDistAuto, boolPtr(false), boolPtr(true)); err != nil || m != model.WGDistIPv6Public || !withV4 {
+		t.Fatalf("expected ipv6_public + withV4=true for pure-v6 peer on /64 host, got %q withV4=%v (%v)", m, withV4, err)
 	}
 
 	// Case 2: Host has only single IPv6 (nat6) + IPv4 egress (no /64, no static pool).
@@ -1369,12 +1369,16 @@ func TestResolvePeerDistModeRules(t *testing.T) {
 		},
 	}
 	// Pure IPv4 peer (missing v6) -> gets ipv6_nat.
-	if m, err := resolvePeerDistMode(natHost, model.WGDistAuto, boolPtr(true), boolPtr(false)); err != nil || m != model.WGDistIPv6NAT {
-		t.Fatalf("expected ipv6_nat for pure-v4 peer on single-v6 host, got %q (%v)", m, err)
+	if m, withV4, err := resolvePeerDistMode(natHost, model.WGDistAuto, boolPtr(true), boolPtr(false)); err != nil || m != model.WGDistIPv6NAT || withV4 {
+		t.Fatalf("expected ipv6_nat for pure-v4 peer on single-v6 host, got %q withV4=%v (%v)", m, withV4, err)
 	}
 	// Pure IPv6 peer (missing v4) -> gets ipv4_nat.
-	if m, err := resolvePeerDistMode(natHost, model.WGDistAuto, boolPtr(false), boolPtr(true)); err != nil || m != model.WGDistIPv4NAT {
-		t.Fatalf("expected ipv4_nat for pure-v6 peer on nat host, got %q (%v)", m, err)
+	if m, withV4, err := resolvePeerDistMode(natHost, model.WGDistAuto, boolPtr(false), boolPtr(true)); err != nil || m != model.WGDistIPv4NAT || withV4 {
+		t.Fatalf("expected ipv4_nat for pure-v6 peer on nat host, got %q withV4=%v (%v)", m, withV4, err)
+	}
+	// Dual-stack peer (missing nothing) on single-IP host -> auto mode must reject instead of handing out redundant NAT.
+	if m, withV4, err := resolvePeerDistMode(natHost, model.WGDistAuto, boolPtr(true), boolPtr(true)); err == nil {
+		t.Fatalf("expected error for dual-stack peer on single-IP host in auto mode, got %q withV4=%v", m, withV4)
 	}
 }
 

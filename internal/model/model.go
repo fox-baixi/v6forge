@@ -176,6 +176,7 @@ type WGPeer struct {
 	Status            string         `json:"status"` // "active", "disabled", "expired", "quota_exceeded"
 	DistMode          WGDistMode     `json:"dist_mode,omitempty"` // ipv6_public (default if empty), ipv6_nat, ipv4_nat
 	AssignedCIDR      string         `json:"assigned_cidr"`       // e.g. "2401:...::1001/128", "fd52:...::2/128", or "10.66.66.2/32"
+	NAT4CIDR          string         `json:"nat4_cidr,omitempty"` // Optional extra private IPv4 /32 when peer gets public IPv6 + IPv4 NAT egress
 	ClientIP          string         `json:"client_ip"`           // IP assigned on client wg interface
 	Priority          WGPriorityMode `json:"priority"`            // auto, deprecated, preferred, inbound_only
 	ConnectMode       WGConnectMode  `json:"connect_mode,omitempty"`   // auto, forward, reverse

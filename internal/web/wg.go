@@ -458,7 +458,7 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	distMode, err := resolvePeerDistMode(cfg, req.DistMode, nil, nil)
+	distMode, withNAT4, err := resolvePeerDistMode(cfg, req.DistMode, nil, nil)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -522,6 +522,14 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	var nat4CIDR string
+	if withNAT4 {
+		nat4CIDR, _, err = wg.AllocateNAT4IP(cfg.Peers)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 
 	privKey, pubKey, err := wg.GenerateKeyPair()
 	if err != nil {
@@ -545,6 +553,7 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		Status:            "active",
 		DistMode:          distMode,
 		AssignedCIDR:      assignedCIDR,
+		NAT4CIDR:          nat4CIDR,
 		ClientIP:          clientIP,
 		Priority:          prio,
 		ConnectMode:       connMode,
@@ -1036,10 +1045,11 @@ func (s *Server) buildNegotiateKVResponse(cfg model.WGConfig, peer model.WGPeer,
 	}
 
 	return fmt.Sprintf(
-		"ASSIGNED_CIDR=%s\nADDR_WITH_MASK=%s\nDIST_MODE=%s\nSERVER_PUBKEY=%s\nPSK=%s\nMTU=%d\nPRIORITY=%s\nSERVER_V4_EP=%s\nSERVER_V6_EP=%s\nSERVER_V6_HOST=%s\nSERVER_IS_NAT_V4=%t\nSERVER_HAS_OUT_V4=%t\nCONNECT_MODE=%s\n",
+		"ASSIGNED_CIDR=%s\nADDR_WITH_MASK=%s\nDIST_MODE=%s\nNAT4_CIDR=%s\nSERVER_PUBKEY=%s\nPSK=%s\nMTU=%d\nPRIORITY=%s\nSERVER_V4_EP=%s\nSERVER_V6_EP=%s\nSERVER_V6_HOST=%s\nSERVER_IS_NAT_V4=%t\nSERVER_HAS_OUT_V4=%t\nCONNECT_MODE=%s\n",
 		peer.AssignedCIDR,
 		addrWithMask,
 		string(wg.EffectiveDistMode(peer)),
+		strings.TrimSpace(peer.NAT4CIDR),
 		cfg.ServerPublicKey,
 		peer.PresharedKey,
 		mtu,
@@ -1229,7 +1239,7 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	distMode, err := resolvePeerDistMode(cfg, req.DistMode, req.HasIPv4, req.HasIPv6)
+	distMode, withNAT4, err := resolvePeerDistMode(cfg, req.DistMode, req.HasIPv4, req.HasIPv6)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1241,6 +1251,14 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	var nat4CIDR string
+	if withNAT4 {
+		nat4CIDR, _, err = wg.AllocateNAT4IP(cfg.Peers)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 	}
 
 	psk, err := wg.GeneratePresharedKey()
@@ -1259,6 +1277,7 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 		Status:            "active",
 		DistMode:          distMode,
 		AssignedCIDR:      assignedCIDR,
+		NAT4CIDR:          nat4CIDR,
 		ClientIP:          peerClientIP,
 		Priority:          prio,
 		ConnectMode:       connMode,
@@ -1737,10 +1756,11 @@ func (s *Server) wgStaticPoolStats(cfg model.WGConfig) *wgStaticPoolSummary {
 }
 
 // resolvePeerDistMode decides what resource a WireGuard peer receives:
-// - If host has a public IPv6 prefix or static pool: give public IPv6 (which is already both ingress+egress,
-//   so no extra NAT egress is stacked), UNLESS the remote peer explicitly lacks IPv4 and host has IPv4 egress.
-// - If host has no public IPv6 subnet/pool: fill whichever stack the remote peer is missing via shared NAT6/NAT4 egress.
-func resolvePeerDistMode(cfg model.WGConfig, requested model.WGDistMode, hasIPv4, hasIPv6 *bool) (model.WGDistMode, error) {
+// 1. If host has a public IPv6 subnet/pool: ALWAYS give public IPv6 regardless of peer stack;
+//    and if the peer lacks IPv4 and host has IPv4 egress, also provide IPv4 NAT egress (withNAT4=true).
+// 2. If host has NO public IPv6 subnet/pool (single IP only): ONLY provide the egress stack
+//    that the peer is missing (missing v4 -> NAT4, missing v6 -> NAT6; if peer has both -> reject in auto mode).
+func resolvePeerDistMode(cfg model.WGConfig, requested model.WGDistMode, hasIPv4, hasIPv6 *bool) (distMode model.WGDistMode, withNAT4 bool, err error) {
 	p := cfg.PrefixProbe
 	hasPublicV6 := p.Mode == "prefix" || p.Mode == "static_pool" || (p.Mode == "" && p.Passed && strings.TrimSpace(cfg.ParentCIDR) != "")
 	hasNAT6 := p.Mode == "nat6"
@@ -1749,51 +1769,60 @@ func resolvePeerDistMode(cfg model.WGConfig, requested model.WGDistMode, hasIPv4
 	switch requested {
 	case model.WGDistIPv4NAT:
 		if !hasNAT4 {
-			return "", errors.New("当前宿主机未检测到可用 IPv4 出口，无法分发 IPv4 共享出口")
+			return "", false, errors.New("当前宿主机未检测到可用 IPv4 出口，无法分发 IPv4 共享出口")
 		}
-		return model.WGDistIPv4NAT, nil
+		return model.WGDistIPv4NAT, false, nil
 	case model.WGDistIPv6NAT:
 		if hasPublicV6 {
-			// Public IPv6 subnet/pool already serves as egress; never stack NAT6 when public IPv6 is available.
-			return model.WGDistIPv6Public, nil
+			return model.WGDistIPv6Public, false, nil
 		}
 		if !hasNAT6 {
-			return "", errors.New("当前宿主机未检测到可用 IPv6，无法分发 IPv6 出口")
+			return "", false, errors.New("当前宿主机未检测到可用 IPv6，无法分发 IPv6 出口")
 		}
-		return model.WGDistIPv6NAT, nil
+		return model.WGDistIPv6NAT, false, nil
 	case model.WGDistIPv6Public:
 		if hasPublicV6 {
-			return model.WGDistIPv6Public, nil
+			return model.WGDistIPv6Public, false, nil
 		}
 		if hasNAT6 {
-			return model.WGDistIPv6NAT, nil
+			return model.WGDistIPv6NAT, false, nil
 		}
-		return "", errors.New("当前宿主机未检测到可用 IPv6")
+		return "", false, errors.New("当前宿主机未检测到可用 IPv6")
 	case "", model.WGDistAuto:
-		// Pure IPv6 peer (lacks IPv4) -> give IPv4 egress without consuming host IPv6.
-		if hasIPv4 != nil && !*hasIPv4 && hasNAT4 {
-			return model.WGDistIPv4NAT, nil
-		}
-		// Host has public IPv6 prefix/pool -> give public IPv6 (no extra NAT egress).
+		// Rule 1: Host has public IPv6 subnet/pool -> ALWAYS give public IPv6;
+		// if peer lacks IPv4 and host has IPv4 egress, also attach NAT4 egress.
 		if hasPublicV6 {
-			return model.WGDistIPv6Public, nil
+			needV4 := hasIPv4 != nil && !*hasIPv4 && hasNAT4
+			return model.WGDistIPv6Public, needV4, nil
 		}
-		// No public IPv6 subnet/pool -> fill whatever stack the remote peer is missing.
-		if hasIPv6 != nil && !*hasIPv6 && hasNAT6 {
-			return model.WGDistIPv6NAT, nil
+		// Rule 2: Host only has single IP (no subnet/pool) -> strictly give only the missing egress stack.
+		if hasIPv4 != nil || hasIPv6 != nil {
+			missingV4 := hasIPv4 != nil && !*hasIPv4
+			missingV6 := hasIPv6 != nil && !*hasIPv6
+			if missingV4 && hasNAT4 {
+				return model.WGDistIPv4NAT, false, nil
+			}
+			if missingV6 && hasNAT6 {
+				return model.WGDistIPv6NAT, false, nil
+			}
+			if !missingV4 && !missingV6 {
+				return "", false, errors.New("服务端无独立 IPv6 网段可分配，且对端已同时具备 IPv4 和 IPv6，无需补充出口（如需借用出口请在面板手动指定）")
+			}
+			if missingV4 && !hasNAT4 {
+				return "", false, errors.New("对端缺少 IPv4 出口，但服务端未检测到可用 IPv4 出口")
+			}
+			return "", false, errors.New("对端缺少 IPv6 出口，但服务端未检测到可用 IPv6 出口")
 		}
-		if hasIPv4 != nil && !*hasIPv4 && hasNAT4 {
-			return model.WGDistIPv4NAT, nil
-		}
+		// Manual creation with "auto" when host has no public IPv6 subnet/pool
 		if hasNAT6 {
-			return model.WGDistIPv6NAT, nil
+			return model.WGDistIPv6NAT, false, nil
 		}
 		if hasNAT4 {
-			return model.WGDistIPv4NAT, nil
+			return model.WGDistIPv4NAT, false, nil
 		}
-		return "", errors.New("宿主机未检测到可用的 IPv6 或 IPv4 分发能力，请先点击「检测网络权限」")
+		return "", false, errors.New("宿主机未检测到可用的 IPv6 或 IPv4 分发能力，请先点击「检测网络权限」")
 	default:
-		return "", fmt.Errorf("无效的分发模式: %s", requested)
+		return "", false, fmt.Errorf("无效的分发模式: %s", requested)
 	}
 }
 

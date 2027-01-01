@@ -739,16 +739,10 @@ function refreshAutoDiscoveryBox() {
 function fillWGSettingsModal() {
   const wg = state.wg || {};
   const cfg = wg.config || {};
-  const probe = cfg.prefix_probe || {};
   $("wg-enabled").checked = Boolean(cfg.enabled);
   $("wg-iface").value = cfg.interface || "wg-v6";
   $("wg-port").value = cfg.listen_port || 51820;
-  $("wg-endpoint").value = cfg.endpoint || "";
   $("wg-stale-days").value = cfg.stale_days ?? 3;
-  $("wg-parent-cidr").value = cfg.parent_cidr || probe.prefix || "";
-  if (cfg.parent_interface && $("wg-parent-iface")) {
-    $("wg-parent-iface").value = cfg.parent_interface;
-  }
   $("wg-panel-url").value = cfg.panel_base_url || "";
   $("wg-enroll-enabled").checked = Boolean(cfg.enroll_enabled);
   $("wg-enroll-secret").value = cfg.enroll_secret || "";
@@ -1014,14 +1008,14 @@ function renderWGPeersTable(peers, liveMap, staleDays, totalCount) {
                 <input type="checkbox" class="wg-row-check" data-id="${esc(p.id)}" ${checked ? "checked" : ""} />
               </td>
               <td>
-                <button type="button" class="km-node-link" onclick="openWGPeerConfig('${esc(p.id)}')" title="点击查看完整配置与部署指令">${esc(p.name)}</button>
+                <button type="button" class="km-node-link" onclick="copyWGPeerDeploy('${esc(p.id)}')" title="点击复制一键接入命令">${esc(p.name)}</button>
                 ${p.auto_enrolled ? ` <span class="badge badge-purple" style="margin-left:4px">自动发现</span>` : ""}
                 ${p.peer_endpoint ? `<div class="muted" style="font-size:11px;margin-top:2px">对端: <code>${esc(p.peer_endpoint)}</code></div>` : ""}
               </td>
               <td>
                 <div class="km-ip-cell">
                   <code title="${esc(p.assigned_cidr)}">${esc(shortenIPv6CIDR(p.assigned_cidr))}</code>
-                  ${p.dist_mode === "ipv4_nat" ? `<span class="badge badge-blue">NAT4 出口</span>` : (p.dist_mode === "ipv6_nat" ? `<span class="badge badge-purple">NAT6 出口</span>` : "")}
+                  ${p.dist_mode === "ipv4_nat" ? `<span class="badge badge-blue">NAT4 出口</span>` : (p.dist_mode === "ipv6_nat" ? `<span class="badge badge-purple">NAT6 出口</span>` : (p.nat4_cidr ? `<span class="badge badge-blue" title="${esc(p.nat4_cidr)}">+ NAT4 出口</span>` : ""))}
                   <button type="button" class="icon-btn" title="复制分配地址" onclick="copyText('${esc(p.assigned_cidr)}', '分配地址')">📋</button>
                 </div>
               </td>
@@ -1041,8 +1035,7 @@ function renderWGPeersTable(peers, liveMap, staleDays, totalCount) {
               </td>
               <td style="text-align:right;padding-right:14px">
                 <div class="km-row-actions">
-                  <button type="button" class="icon-btn icon-btn-primary" title="查看部署指令与配置" onclick="openWGPeerConfig('${esc(p.id)}')">📥</button>
-                  <button type="button" class="icon-btn" title="直接复制一键部署命令" onclick="copyWGPeerDeploy('${esc(p.id)}')">📋</button>
+                  <button type="button" class="icon-btn icon-btn-primary" title="复制一键接入命令" onclick="copyWGPeerDeploy('${esc(p.id)}')">📋</button>
                   <button type="button" class="icon-btn" title="编辑节点" onclick="openWGEditModal('${esc(p.id)}')">✏️</button>
                   <button type="button" class="icon-btn" title="${p.enabled ? "停用节点" : "启用节点"}" onclick="toggleWGPeer('${esc(p.id)}', ${p.enabled ? "false" : "true"})">${p.enabled ? "⏸" : "▶"}</button>
                   <button type="button" class="icon-btn icon-btn-danger" title="删除节点" onclick="deleteWGPeer('${esc(p.id)}')">🗑</button>
@@ -1079,21 +1072,30 @@ function renderWGPeersTable(peers, liveMap, staleDays, totalCount) {
   });
 }
 
-window.copyWGPeerDeploy = (id) => {
+window.copyWGPeerDeploy = async (id) => {
   const wg = state.wg || {};
   const cfg = wg.config || {};
   const peer = (cfg.peers || []).find((x) => x.id === id);
   if (!peer) return;
   const base = getWGBaseURL();
   if (peer.download_token && !peer.auto_enrolled) {
-    copyText(`curl -fsSL "${base}/api/wg/script/${peer.download_token}" | sudo bash`, `节点「${peer.name}」一键部署命令`);
+    copyText(`curl -fsSL "${base}/api/wg/script/${peer.download_token}" | sudo bash`, `节点「${peer.name}」一键接入命令`);
     return;
   }
   if (peer.auto_enrolled && cfg.enroll_enabled && cfg.enroll_secret) {
     copyText(`curl -fsSL "${base}/api/wg/enroll?token=${cfg.enroll_secret}" | sudo bash`, "自动发现一键接入命令");
     return;
   }
-  openWGPeerConfig(id);
+  try {
+    const data = await api("GET", `/api/wg/peers/${id}/config`);
+    if (data.online_cmd) {
+      copyText(data.online_cmd, `节点「${peer.name}」一键接入命令`);
+    } else {
+      toast("该节点暂无可用的在线接入链接", true);
+    }
+  } catch (err) {
+    toast(err.message, true);
+  }
 };
 
 window.openWGEditModal = (id) => {
@@ -1213,14 +1215,14 @@ $("btn-wg-batch-delete").addEventListener("click", async () => {
 });
 
 // Backdrop click & Escape key close for WG modals
-["wg-add-modal", "wg-settings-modal", "wg-edit-modal", "wg-config-modal"].forEach((id) => {
+["wg-add-modal", "wg-settings-modal", "wg-edit-modal"].forEach((id) => {
   $(id).addEventListener("click", (e) => {
     if (e.target === $(id)) $(id).classList.add("hidden");
   });
 });
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
-  ["wg-add-modal", "wg-settings-modal", "wg-edit-modal", "wg-config-modal"].forEach((id) => {
+  ["wg-add-modal", "wg-settings-modal", "wg-edit-modal"].forEach((id) => {
     $(id).classList.add("hidden");
   });
 });
@@ -1237,24 +1239,25 @@ $("btn-wg-probe").addEventListener("click", async () => {
   btn.textContent = "检测中...";
   try {
     const res = await api("POST", "/api/wg/probe", {
-      prefix: $("wg-parent-cidr").value.trim() || $("gen-cidr").value.trim(),
-      interface: $("wg-parent-iface").value || $("gen-iface").value,
+      prefix: "",
+      interface: "",
     });
     if (res.probe && res.probe.passed) {
-      toast("检测通过！已开放 IPv6 WireGuard 分发功能");
+      toast((res.probe && res.probe.message) || "检测通过！已开放 WireGuard 分发功能");
     } else {
-      toast((res.probe && res.probe.message) || "未检测到完整的 IPv6 网段权限", true);
+      toast((res.probe && res.probe.message) || "未检测到可用的分发能力", true);
     }
     await loadWGStatus();
   } catch (err) {
     toast(err.message, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = "检测 /64 权限";
+    btn.textContent = "检测网络权限";
   }
 });
 
 async function saveWGConfig(rotateSecret = false, closeOnSuccess = true) {
+  const curCfg = (state.wg && state.wg.config) || {};
   const enrollEnabled = $("wg-enroll-enabled").checked;
   const enabled = enrollEnabled ? true : $("wg-enabled").checked;
   const enrollTrafficRaw = $("wg-enroll-traffic-limit").value.trim();
@@ -1262,10 +1265,8 @@ async function saveWGConfig(rotateSecret = false, closeOnSuccess = true) {
     enabled,
     interface: $("wg-iface").value.trim() || "wg-v6",
     listen_port: Number($("wg-port").value) || 51820,
-    endpoint: $("wg-endpoint").value.trim(),
+    endpoint: curCfg.endpoint || "",
     panel_base_url: $("wg-panel-url").value.trim(),
-    parent_cidr: $("wg-parent-cidr").value.trim(),
-    parent_interface: $("wg-parent-iface").value,
     stale_days: Number($("wg-stale-days").value),
     enroll_enabled: enrollEnabled,
     rotate_enroll_secret: rotateSecret,
@@ -1333,10 +1334,10 @@ $("wg-peer-form").addEventListener("submit", async (e) => {
     $("wg-peer-connect-mode").dispatchEvent(new Event("change"));
     $("wg-add-modal").classList.add("hidden");
     if (res.apply_warning) toast("节点已创建，告警: " + res.apply_warning, true);
-    else toast("节点已创建，正在打开部署命令");
+    else toast("节点已创建");
     await loadWGStatus();
     if (res.peer && res.peer.id) {
-      openWGPeerConfig(res.peer.id);
+      copyWGPeerDeploy(res.peer.id);
     }
   } catch (err) {
     toast(err.message, true);
@@ -1368,32 +1369,6 @@ $("wg-edit-form").addEventListener("submit", async (e) => {
     toast(err.message, true);
   }
 });
-
-window.openWGPeerConfig = async (id) => {
-  try {
-    const data = await api("GET", `/api/wg/peers/${id}/config`);
-    $("wg-modal-title").textContent = `节点「${data.peer_name}」IPv6 WireGuard 接入配置`;
-    const modeLabel = data.negotiated_via || data.connect_mode || "auto";
-    const limitLabel = data.traffic_limit_bytes > 0 ? ` | 流量限制: ${fmtBytes(data.traffic_limit_bytes)}` : "";
-    $("wg-modal-meta").textContent = `分配地址: ${data.assigned_cidr} | 优先度: ${data.priority} | 连接方式: ${modeLabel}${limitLabel}${data.auto_enrolled ? " | 自动发现接入" : ""}`;
-    if (data.online_cmd) {
-      $("wg-modal-online").textContent = data.online_cmd;
-      $("wg-modal-online-wrap").classList.remove("hidden");
-    } else {
-      $("wg-modal-online-wrap").classList.add("hidden");
-    }
-    $("wg-modal-conf").textContent = data.client_config || "";
-    $("wg-modal-script").textContent = data.install_script || "";
-    $("wg-config-modal").classList.remove("hidden");
-  } catch (err) {
-    toast(err.message, true);
-  }
-};
-
-$("btn-wg-copy-online").addEventListener("click", () => copyText($("wg-modal-online").textContent, "在线安装/协商命令"));
-$("btn-wg-copy-conf").addEventListener("click", () => copyText($("wg-modal-conf").textContent, "wg-v6.conf 配置"));
-$("btn-wg-copy-script").addEventListener("click", () => copyText($("wg-modal-script").textContent, "离线安装脚本"));
-$("btn-wg-modal-close").addEventListener("click", () => $("wg-config-modal").classList.add("hidden"));
 
 window.toggleWGPeer = async (id, enabled) => {
   try {

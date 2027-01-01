@@ -456,7 +456,7 @@
         </div>
         <div class="field full modal-actions" style="margin-top:2px">
           <button type="button" id="btn-wg-add-cancel" class="btn btn-ghost">取消</button>
-          <button type="submit" class="btn btn-primary">添加节点并弹出部署命令</button>
+          <button type="submit" class="btn btn-primary">添加节点并复制接入命令</button>
         </div>
       </form>
 
@@ -556,22 +556,10 @@
           <input id="wg-port" type="number" min="1" max="65535" value="51820" />
         </div>
         <div class="field">
-          <label>公网连接入口</label>
-          <input id="wg-endpoint" type="text" placeholder="IPv4、NAT IP:端口、[IPv6] 或留空" />
-        </div>
-        <div class="field">
           <label>无连接废弃天数</label>
           <input id="wg-stale-days" type="number" min="0" max="365" value="3" placeholder="默认 3 天，0 不废弃" />
         </div>
         <div class="field">
-          <label>父 IPv6 网段</label>
-          <input id="wg-parent-cidr" type="text" placeholder="2401:b60:e0da:3e::/64" />
-        </div>
-        <div class="field">
-          <label>物理出口网卡</label>
-          <select id="wg-parent-iface"></select>
-        </div>
-        <div class="field full">
           <label>控制面访问地址</label>
           <input id="wg-panel-url" type="text" placeholder="留空自动识别当前网址，或填 https://xxx.xx" />
         </div>
@@ -684,42 +672,6 @@
           <button type="submit" class="btn btn-primary">保存修改</button>
         </div>
       </form>
-    </div>
-  </div>
-
-  <!-- WireGuard Peer Config & Install Command Modal -->
-  <div id="wg-config-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card modal-primary" style="max-width:660px">
-      <h3 id="wg-modal-title">WireGuard IPv6 客户端接入配置</h3>
-      <div id="wg-modal-meta" class="muted" style="font-size:12px;margin-bottom:12px"></div>
-
-      <div id="wg-modal-online-wrap" style="margin-bottom:12px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-          <label style="font-size:12px;color:var(--muted)">方式一：在线一键安装命令</label>
-          <button type="button" id="btn-wg-copy-online" class="btn btn-secondary btn-sm">复制命令</button>
-        </div>
-        <pre id="wg-modal-online" class="code-box" style="max-height:80px"></pre>
-      </div>
-
-      <div style="margin-bottom:12px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-          <label style="font-size:12px;color:var(--muted)">方式二：wg-v6.conf 配置文件</label>
-          <button type="button" id="btn-wg-copy-conf" class="btn btn-secondary btn-sm">复制配置</button>
-        </div>
-        <pre id="wg-modal-conf" class="code-box" style="max-height:210px"></pre>
-      </div>
-
-      <div style="margin-bottom:14px">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px">
-          <label style="font-size:12px;color:var(--muted)">方式三：离线完整安装脚本</label>
-          <button type="button" id="btn-wg-copy-script" class="btn btn-secondary btn-sm">复制脚本</button>
-        </div>
-        <pre id="wg-modal-script" class="code-box" style="max-height:130px"></pre>
-      </div>
-
-      <div class="modal-actions">
-        <button type="button" id="btn-wg-modal-close" class="btn btn-primary">关闭</button>
-      </div>
     </div>
   </div>
 
