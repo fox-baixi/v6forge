@@ -591,4 +591,61 @@ wireguard-tools-1.0.20210914-r4 x86_64 {wireguard-tools} (GPL-2.0-only) [install
 	}
 }
 
+func TestProbeStaticIPv6PoolReservesDefaultHostIP(t *testing.T) {
+	mgr := NewManager(nil, nil, t.TempDir())
+	mgr.SetProbeDialFunc(func(ctx context.Context, srcIP string) (string, error) {
+		return "[2606:4700:4700::1111]:443", nil
+	})
+
+	// Only 1 public IPv6 -> must fail because 1 default IPv6 must stay reserved for host.
+	single := mgr.ProbeStaticIPv6Pool("eth0", []string{"2001:db8:1::10/64"}, map[string]bool{"2001:db8:1::10": true}, "", nil)
+	if single.Passed {
+		t.Fatalf("expected single IPv6 host to fail static pool probe, got %+v", single)
+	}
+	if single.ReservedHostIPv6 != "2001:db8:1::10" {
+		t.Fatalf("expected reserved host IPv6 to be recorded, got %q", single.ReservedHostIPv6)
+	}
+
+	// Multiple static IPv6s (plus gateway and private ULA which must be ignored) -> passes in static_pool mode.
+	multi := mgr.ProbeStaticIPv6Pool(
+		"eth0",
+		[]string{"2001:db8:1::1", "2001:db8:1::10/128", "2001:db8:1::11/128", "2001:db8:1::12/128", "fd00::1/64"},
+		map[string]bool{"2001:db8:1::10": true, "2001:db8:1::11": true, "2001:db8:1::12": true},
+		"",
+		map[string]string{"2001:db8:1::1": "gateway"},
+	)
+	if !multi.Passed || multi.Mode != "static_pool" {
+		t.Fatalf("expected static_pool pass, got %+v", multi)
+	}
+	if multi.ReservedHostIPv6 != "2001:db8:1::10" {
+		t.Fatalf("expected first valid host IPv6 to be reserved, got %q", multi.ReservedHostIPv6)
+	}
+	if len(multi.StaticPoolIPs) != 2 {
+		t.Fatalf("expected 2 distributable pool IPs, got %v", multi.StaticPoolIPs)
+	}
+}
+
+func TestAllocatePeerFromPoolExcludesReservedAndForwarding(t *testing.T) {
+	pool := []string{"2001:db8:1::11", "2001:db8:1::12", "2001:db8:1::13"}
+	// ::11 is used by forwarding; ::12 is already assigned to a WG peer.
+	excludes := []string{"2001:db8:1::10", "2001:db8:1::11"}
+	existing := []model.WGPeer{
+		{Name: "peer1", AssignedCIDR: "2001:db8:1::12/128"},
+	}
+
+	cidr, clientIP, err := AllocatePeerFromPool(pool, excludes, existing)
+	if err != nil {
+		t.Fatalf("expected allocation to succeed, got %v", err)
+	}
+	if cidr != "2001:db8:1::13/128" || clientIP != "2001:db8:1::13" {
+		t.Fatalf("expected 2001:db8:1::13/128, got %s (%s)", cidr, clientIP)
+	}
+
+	// Now all pool IPs are taken -> must fail cleanly.
+	existing = append(existing, model.WGPeer{Name: "peer2", AssignedCIDR: cidr})
+	if _, _, err := AllocatePeerFromPool(pool, excludes, existing); err == nil {
+		t.Fatalf("expected pool exhaustion error, got nil")
+	}
+}
+
 

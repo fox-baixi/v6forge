@@ -127,14 +127,17 @@ const (
 )
 
 // WGPrefixProbe caches the result of testing whether the host truly has full
-// outbound/routable permission on its IPv6 prefix (beyond just its primary IP).
+// outbound/routable permission on its IPv6 prefix or multiple discrete static public IPv6s.
 type WGPrefixProbe struct {
-	Prefix    string    `json:"prefix"`
-	Interface string    `json:"interface"`
-	ProbeIP   string    `json:"probe_ip,omitempty"`
-	Passed    bool      `json:"passed"`
-	Message   string    `json:"message"`
-	CheckedAt time.Time `json:"checked_at,omitempty"`
+	Prefix           string    `json:"prefix"`
+	Interface        string    `json:"interface"`
+	ProbeIP          string    `json:"probe_ip,omitempty"`
+	Passed           bool      `json:"passed"`
+	Mode             string    `json:"mode,omitempty"`               // "prefix" (default) or "static_pool"
+	ReservedHostIPv6 string    `json:"reserved_host_ipv6,omitempty"` // Default host IPv6 reserved exclusively for host
+	StaticPoolIPs    []string  `json:"static_pool_ips,omitempty"`    // Distributable discrete public IPv6s (/128)
+	Message          string    `json:"message"`
+	CheckedAt        time.Time `json:"checked_at,omitempty"`
 }
 
 // WGConnectMode defines who initiates the WireGuard UDP handshake.

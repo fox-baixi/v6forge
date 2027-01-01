@@ -106,6 +106,7 @@ func (s *Server) handleWGStatus(w http.ResponseWriter, r *http.Request) {
 	cfg, _ := s.wgMgr.EnsureServerKeys()
 	runtimeSt := s.wgMgr.Status()
 	hints := s.detectWGNetworkHints()
+	poolStats := s.wgStaticPoolStats(cfg)
 
 	cfg.ServerPrivateKey = ""
 	for i := range cfg.Peers {
@@ -117,6 +118,7 @@ func (s *Server) handleWGStatus(w http.ResponseWriter, r *http.Request) {
 		"config":                cfg,
 		"panel_base_url":        s.detectPanelBaseURL(r, cfg),
 		"network_hints":         hints,
+		"static_pool_stats":     poolStats,
 		"offline_uninstall_cmd": wg.OfflineClientUninstallCommand(),
 	})
 }
@@ -138,33 +140,75 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 	prefix := strings.TrimSpace(req.Prefix)
 	iface := strings.TrimSpace(req.Interface)
 
-	if (prefix == "" || iface == "") && s.netMgr != nil {
-		if ifaces, err := s.netMgr.ScanSystemInterfaces(); err == nil {
-			for _, nic := range s.filterHostInterfaces(ifaces) {
-				for _, p := range nic.Prefixes {
-					if parsed, err := netip.ParsePrefix(p); err == nil && parsed.Addr().Is6() && parsed.Addr().IsGlobalUnicast() && !parsed.Addr().IsPrivate() && parsed.Bits() < 128 {
-						if prefix == "" {
-							prefix = parsed.Masked().String()
-						}
-						if iface == "" {
-							iface = nic.Name
-						}
-						break
+	var hostIfaces []model.SystemInterface
+	if s.netMgr != nil {
+		if scanned, err := s.netMgr.ScanSystemInterfaces(); err == nil {
+			hostIfaces = s.filterHostInterfaces(scanned)
+		}
+	}
+
+	if prefix == "" || iface == "" {
+		for _, nic := range hostIfaces {
+			if iface != "" && nic.Name != iface {
+				continue
+			}
+			for _, p := range nic.Prefixes {
+				if parsed, err := netip.ParsePrefix(p); err == nil && parsed.Addr().Is6() && parsed.Addr().IsGlobalUnicast() && !parsed.Addr().IsPrivate() && parsed.Bits() < 128 {
+					if prefix == "" {
+						prefix = parsed.Masked().String()
 					}
-				}
-				if prefix != "" && iface != "" {
+					if iface == "" {
+						iface = nic.Name
+					}
 					break
 				}
+			}
+			if prefix != "" && iface != "" {
+				break
+			}
+		}
+	}
+	// If no < /128 prefix was found, still pick the first host NIC that has public IPv6 addresses
+	// so discrete static IPv6 pool detection can run.
+	if iface == "" {
+		for _, nic := range hostIfaces {
+			for _, raw := range nic.IPv6Addrs {
+				ipStr := strings.TrimSpace(strings.Split(raw, "/")[0])
+				if addr, err := netip.ParseAddr(ipStr); err == nil && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
+					iface = nic.Name
+					break
+				}
+			}
+			if iface != "" {
+				break
 			}
 		}
 	}
 
+	var gateways map[string]string
 	var exclude []string
 	if s.netMgr != nil {
-		_, _, exclude = s.protectedIPSets()
+		gateways, _, exclude = s.protectedIPSets()
 	}
 
 	probe := s.wgMgr.ProbePrefixPermission(prefix, iface, exclude)
+
+	// Fallback: if full /64 prefix permission is unavailable, check whether the host has
+	// multiple discrete static public IPv6 addresses (reserving 1 default IPv6 for the host).
+	if !probe.Passed && iface != "" {
+		curCfg := s.store.WGConfig()
+		candidates, attached := s.collectHostStaticIPv6Candidates(iface, hostIfaces, curCfg)
+		staticProbe := s.wgMgr.ProbeStaticIPv6Pool(iface, candidates, attached, curCfg.PrefixProbe.ReservedHostIPv6, gateways)
+		if staticProbe.Passed {
+			if staticProbe.Prefix == "" && prefix != "" {
+				staticProbe.Prefix = prefix
+			}
+			probe = staticProbe
+		} else if len(candidates) >= 2 {
+			// Host had >=2 static IPv6s but connectivity check failed; surface that specific error.
+			probe = staticProbe
+		}
+	}
 
 	// Compute default PUBLIC IPv4 endpoint OUTSIDE the Store write lock (never auto-fill private NAT IPv4!).
 	var detectedEndpoint string
@@ -178,11 +222,14 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 	cfg, err := s.store.UpdateWGConfig(func(c *model.WGConfig) error {
 		c.PrefixProbe = probe
 		if probe.Passed {
-			if c.ParentCIDR == "" || c.ParentCIDR != probe.Prefix {
+			if probe.Prefix != "" && (c.ParentCIDR == "" || c.ParentCIDR != probe.Prefix) {
 				c.ParentCIDR = probe.Prefix
 			}
-			if c.ParentInterface == "" || c.ParentInterface != probe.Interface {
+			if probe.Interface != "" && (c.ParentInterface == "" || c.ParentInterface != probe.Interface) {
 				c.ParentInterface = probe.Interface
+			}
+			if probe.Mode == "static_pool" {
+				c.EnrollDefaultPrefix = 128
 			}
 			if c.Endpoint == "" && detectedEndpoint != "" {
 				c.Endpoint = detectedEndpoint
@@ -200,10 +247,12 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 	if !probe.Passed {
 		_ = s.wgMgr.Apply()
 	}
+	poolStats := s.wgStaticPoolStats(cfg)
 	cfg.ServerPrivateKey = ""
 	writeJSON(w, http.StatusOK, map[string]any{
-		"probe":  probe,
-		"config": cfg,
+		"probe":             probe,
+		"config":            cfg,
+		"static_pool_stats": poolStats,
 	})
 }
 
@@ -283,6 +332,9 @@ func (s *Server) handleWGUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		c.EnrollEnabled = req.EnrollEnabled && req.Enabled
 		if req.EnrollDefaultPrefix >= 65 && req.EnrollDefaultPrefix <= 128 {
 			c.EnrollDefaultPrefix = req.EnrollDefaultPrefix
+		}
+		if c.PrefixProbe.Mode == "static_pool" {
+			c.EnrollDefaultPrefix = 128
 		}
 		if isValidWGPriority(req.EnrollDefaultPriority) {
 			c.EnrollDefaultPriority = req.EnrollDefaultPriority
@@ -380,7 +432,7 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "未通过完整 IPv6 网段权限检测，该功能暂不开放")
 		return
 	}
-	if cfg.ParentCIDR == "" {
+	if cfg.PrefixProbe.Mode != "static_pool" && cfg.ParentCIDR == "" {
 		writeError(w, http.StatusBadRequest, "请先检测并配置父 IPv6 网段")
 		return
 	}
@@ -434,17 +486,7 @@ func (s *Server) handleWGCreatePeer(w http.ResponseWriter, r *http.Request) {
 		prefixLen = 128
 	}
 
-	var exclude []string
-	if s.netMgr != nil {
-		_, _, exclude = s.protectedIPSets()
-	}
-
-	var assignedCIDR, clientIP string
-	if custom := strings.TrimSpace(req.CustomCIDR); custom != "" {
-		assignedCIDR, clientIP, err = validateCustomPeerCIDR(cfg.ParentCIDR, custom, exclude, cfg.Peers)
-	} else {
-		assignedCIDR, clientIP, err = wg.AllocatePeerRange(cfg.ParentCIDR, prefixLen, exclude, cfg.Peers)
-	}
+	assignedCIDR, clientIP, err := s.wgAllocateForPeer(cfg, prefixLen, strings.TrimSpace(req.CustomCIDR))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1151,11 +1193,10 @@ func (s *Server) handleWGEnrollApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var exclude []string
-	if s.netMgr != nil {
-		_, _, exclude = s.protectedIPSets()
+	if cfg.PrefixProbe.Mode == "static_pool" {
+		prefixLen = 128
 	}
-	assignedCIDR, peerClientIP, err := wg.AllocatePeerRange(cfg.ParentCIDR, prefixLen, exclude, cfg.Peers)
+	assignedCIDR, peerClientIP, err := s.wgAllocateForPeer(cfg, prefixLen, "")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -1469,3 +1510,249 @@ func validateCustomPeerCIDR(parentCIDR, custom string, excludeIPs []string, peer
 	b[15] |= 1
 	return pref.String(), netip.AddrFrom16(b).String(), nil
 }
+
+// collectHostStaticIPv6Candidates gathers all global unicast non-private IPv6 addresses
+// on the target physical NIC, merged with previously recorded static pool IPs and active
+// /128 WG peer IPs so re-probing while peers are active never drops distributed addresses.
+func (s *Server) collectHostStaticIPv6Candidates(iface string, hostIfaces []model.SystemInterface, cfg model.WGConfig) (candidates []string, attached map[string]bool) {
+	attached = make(map[string]bool)
+	seen := make(map[string]struct{})
+	add := func(raw string, isAttached bool) {
+		ipStr := strings.TrimSpace(raw)
+		if idx := strings.IndexByte(ipStr, '/'); idx > 0 {
+			ipStr = ipStr[:idx]
+		}
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil {
+			return
+		}
+		addr = addr.Unmap()
+		if !addr.Is6() || !addr.IsGlobalUnicast() || addr.IsPrivate() {
+			return
+		}
+		canon := addr.String()
+		if isAttached {
+			attached[canon] = true
+		}
+		if _, dup := seen[canon]; !dup {
+			seen[canon] = struct{}{}
+			candidates = append(candidates, canon)
+		}
+	}
+
+	for _, nic := range hostIfaces {
+		if iface != "" && nic.Name != iface {
+			continue
+		}
+		for _, raw := range nic.IPv6Addrs {
+			add(raw, true)
+		}
+	}
+	if cfg.PrefixProbe.ReservedHostIPv6 != "" {
+		add(cfg.PrefixProbe.ReservedHostIPv6, false)
+	}
+	for _, raw := range cfg.PrefixProbe.StaticPoolIPs {
+		add(raw, false)
+	}
+	for _, p := range cfg.Peers {
+		if pref, err := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); err == nil && pref.Bits() == 128 {
+			add(pref.Addr().String(), false)
+		}
+	}
+	return candidates, attached
+}
+
+// wgStaticPoolIPs returns the live list of distributable static IPv6s (excluding ReservedHostIPv6).
+func (s *Server) wgStaticPoolIPs(cfg model.WGConfig) []string {
+	reserved := ""
+	if a, err := netip.ParseAddr(strings.TrimSpace(cfg.PrefixProbe.ReservedHostIPv6)); err == nil {
+		reserved = a.Unmap().String()
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(cfg.PrefixProbe.StaticPoolIPs))
+	add := func(raw string) {
+		ipStr := strings.TrimSpace(raw)
+		if idx := strings.IndexByte(ipStr, '/'); idx > 0 {
+			ipStr = ipStr[:idx]
+		}
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil {
+			return
+		}
+		addr = addr.Unmap()
+		if !addr.Is6() || !addr.IsGlobalUnicast() || addr.IsPrivate() {
+			return
+		}
+		canon := addr.String()
+		if canon == reserved {
+			return
+		}
+		if _, dup := seen[canon]; !dup {
+			seen[canon] = struct{}{}
+			out = append(out, canon)
+		}
+	}
+
+	for _, ip := range cfg.PrefixProbe.StaticPoolIPs {
+		add(ip)
+	}
+	if s.netMgr != nil && cfg.ParentInterface != "" {
+		if scanned, err := s.netMgr.ScanSystemInterfaces(); err == nil {
+			for _, nic := range s.filterHostInterfaces(scanned) {
+				if nic.Name != cfg.ParentInterface {
+					continue
+				}
+				for _, raw := range nic.IPv6Addrs {
+					add(raw)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// wgAllocationExcludes returns all IPv6 addresses that WireGuard must never allocate:
+// - In prefix mode: gateways, host primary IPs, managed IPs, reserved host IPv6, and forwarding-used IPs.
+// - In static_pool mode: reserved host IPv6 (always kept for host), gateways, and forwarding-used IPs.
+func (s *Server) wgAllocationExcludes(cfg model.WGConfig) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(raw string) {
+		a, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			return
+		}
+		canon := a.Unmap().String()
+		if _, dup := seen[canon]; !dup {
+			seen[canon] = struct{}{}
+			out = append(out, canon)
+		}
+	}
+
+	if cfg.PrefixProbe.ReservedHostIPv6 != "" {
+		add(cfg.PrefixProbe.ReservedHostIPv6)
+	}
+	for ip := range s.forwardingUsedIPs() {
+		add(ip)
+	}
+	if s.netMgr != nil {
+		if cfg.PrefixProbe.Mode == "static_pool" {
+			for gw := range s.netMgr.ScanGatewayIPs() {
+				add(gw)
+			}
+		} else {
+			_, _, allExclude := s.protectedIPSets()
+			for _, ip := range allExclude {
+				add(ip)
+			}
+		}
+	}
+	return out
+}
+
+type wgStaticPoolSummary struct {
+	Total             int    `json:"total"`
+	Available         int    `json:"available"`
+	UsedByWG          int    `json:"used_by_wg"`
+	UsedByForwarding  int    `json:"used_by_forwarding"`
+	ReservedHostIPv6  string `json:"reserved_host_ipv6,omitempty"`
+}
+
+func (s *Server) wgStaticPoolStats(cfg model.WGConfig) *wgStaticPoolSummary {
+	if cfg.PrefixProbe.Mode != "static_pool" {
+		return nil
+	}
+	pool := s.wgStaticPoolIPs(cfg)
+	fwdUsed := s.forwardingUsedIPs()
+	var gateways map[string]string
+	if s.netMgr != nil {
+		gateways = s.netMgr.ScanGatewayIPs()
+	}
+	wgPeers := make(map[string]struct{}, len(cfg.Peers))
+	for _, p := range cfg.Peers {
+		if pref, err := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); err == nil && pref.Bits() == 128 {
+			wgPeers[pref.Addr().Unmap().String()] = struct{}{}
+		}
+	}
+
+	stats := &wgStaticPoolSummary{
+		ReservedHostIPv6: cfg.PrefixProbe.ReservedHostIPv6,
+	}
+	for _, ip := range pool {
+		if _, isGW := gateways[ip]; isGW {
+			continue
+		}
+		stats.Total++
+		if _, inWG := wgPeers[ip]; inWG {
+			stats.UsedByWG++
+		} else if _, inFwd := fwdUsed[ip]; inFwd {
+			stats.UsedByForwarding++
+		} else {
+			stats.Available++
+		}
+	}
+	return stats
+}
+
+func (s *Server) wgAllocateForPeer(cfg model.WGConfig, prefixLen int, customCIDR string) (assignedCIDR, clientIP string, err error) {
+	exclude := s.wgAllocationExcludes(cfg)
+	if cfg.PrefixProbe.Mode == "static_pool" {
+		if prefixLen != 0 && prefixLen != 128 {
+			return "", "", errors.New("当前为独立 IPv6 池模式，仅支持分发 /128 单地址")
+		}
+		poolIPs := s.wgStaticPoolIPs(cfg)
+		if customCIDR != "" {
+			return validateCustomPoolCIDR(poolIPs, customCIDR, exclude, cfg.Peers)
+		}
+		return wg.AllocatePeerFromPool(poolIPs, exclude, cfg.Peers)
+	}
+	if customCIDR != "" {
+		return validateCustomPeerCIDR(cfg.ParentCIDR, customCIDR, exclude, cfg.Peers)
+	}
+	return wg.AllocatePeerRange(cfg.ParentCIDR, prefixLen, exclude, cfg.Peers)
+}
+
+func validateCustomPoolCIDR(poolIPs []string, custom string, excludeIPs []string, peers []model.WGPeer) (assignedCIDR, clientIP string, err error) {
+	var addr netip.Addr
+	if strings.Contains(custom, "/") {
+		pref, pErr := netip.ParsePrefix(strings.TrimSpace(custom))
+		if pErr != nil || !pref.Addr().Is6() {
+			return "", "", errors.New("无效的自定义 IPv6 CIDR")
+		}
+		if pref.Bits() != 128 {
+			return "", "", errors.New("当前为独立 IPv6 池模式，仅支持分发 /128 单地址")
+		}
+		addr = pref.Addr().Unmap()
+	} else {
+		a, aErr := netip.ParseAddr(strings.TrimSpace(custom))
+		if aErr != nil || !a.Is6() {
+			return "", "", errors.New("无效的自定义 IPv6 地址")
+		}
+		addr = a.Unmap()
+	}
+
+	canon := addr.String()
+	inPool := false
+	for _, p := range poolIPs {
+		if a, err := netip.ParseAddr(strings.TrimSpace(p)); err == nil && a.Unmap().String() == canon {
+			inPool = true
+			break
+		}
+	}
+	if !inPool {
+		return "", "", fmt.Errorf("自定义地址 %s 不在可分发的独立 IPv6 池中（可能是宿主机保留默认 IPv6 或非本机地址）", canon)
+	}
+	for _, s := range excludeIPs {
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Unmap().String() == canon {
+			return "", "", fmt.Errorf("地址 %s 已被转发规则占用或为受保护地址，WireGuard 无法分配", canon)
+		}
+	}
+	cand := netip.PrefixFrom(addr, 128)
+	for _, p := range peers {
+		if exist, err := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); err == nil && cand.Overlaps(exist.Masked()) {
+			return "", "", fmt.Errorf("地址 %s 与现有节点 %q (%s) 冲突", canon, p.Name, p.AssignedCIDR)
+		}
+	}
+	return cand.String(), canon, nil
+}
+

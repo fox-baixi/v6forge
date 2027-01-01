@@ -165,6 +165,122 @@ func (m *Manager) ProbePrefixPermission(prefixCIDR, iface string, excludeIPs []s
 	}
 
 	res.Passed = true
+	res.Mode = "prefix"
 	res.Message = fmt.Sprintf("检测通过：随机测试地址 %s 已通过 %s 成功连通公网 IPv6 (%s)，确认拥有完整 %s 分发权限", probeIP, iface, target, p.String())
 	return res
 }
+
+// ProbeStaticIPv6Pool checks whether a host without full /64 routed permission still has
+// multiple discrete public IPv6 addresses (e.g. a few to a dozen static /128s).
+// It always reserves 1 default IPv6 for the host itself and makes the remaining addresses
+// available as a /128 WireGuard distribution pool.
+func (m *Manager) ProbeStaticIPv6Pool(iface string, candidateIPs []string, attachedOnHost map[string]bool, reservedHint string, gateways map[string]string) model.WGPrefixProbe {
+	now := time.Now().UTC()
+	iface = strings.TrimSpace(iface)
+	res := model.WGPrefixProbe{
+		Interface: iface,
+		CheckedAt: now,
+	}
+	if iface == "" {
+		res.Message = "未指定绑定的物理网卡"
+		return res
+	}
+
+	seen := make(map[string]struct{})
+	valid := make([]string, 0, len(candidateIPs))
+	for _, raw := range candidateIPs {
+		s := strings.TrimSpace(raw)
+		if idx := strings.IndexByte(s, '/'); idx > 0 {
+			s = s[:idx]
+		}
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.Is6() || !addr.IsGlobalUnicast() || addr.IsPrivate() {
+			continue
+		}
+		canon := addr.String()
+		if _, isGW := gateways[canon]; isGW {
+			continue
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		valid = append(valid, canon)
+	}
+
+	if len(valid) < 2 {
+		if len(valid) == 1 {
+			res.ReservedHostIPv6 = valid[0]
+		}
+		res.Message = fmt.Sprintf("未检测到完整子网权限，且本机仅发现 %d 条公网 IPv6（必须保留 1 条默认 IPv6 给宿主机自用），无法开放 WireGuard 分发", len(valid))
+		return res
+	}
+
+	reserved := valid[0]
+	if hint := strings.TrimSpace(reservedHint); hint != "" {
+		if a, err := netip.ParseAddr(hint); err == nil {
+			canonHint := a.Unmap().String()
+			if _, ok := seen[canonHint]; ok {
+				// Prefer existing reserved IP if it is still attached on the host (or if attachedOnHost is nil).
+				if attachedOnHost == nil || attachedOnHost[canonHint] {
+					reserved = canonHint
+				}
+			}
+		}
+	}
+	// If reserved isn't attached on host (e.g. first entry came from a detached WG peer), prefer an attached IP.
+	if attachedOnHost != nil && !attachedOnHost[reserved] {
+		for _, ip := range valid {
+			if attachedOnHost[ip] {
+				reserved = ip
+				break
+			}
+		}
+	}
+
+	pool := make([]string, 0, len(valid)-1)
+	var probeIP string
+	for _, ip := range valid {
+		if ip == reserved {
+			continue
+		}
+		pool = append(pool, ip)
+		if probeIP == "" && (attachedOnHost == nil || attachedOnHost[ip]) {
+			probeIP = ip
+		}
+	}
+
+	res.ReservedHostIPv6 = reserved
+	res.StaticPoolIPs = pool
+	res.ProbeIP = probeIP
+
+	// Verify outbound connectivity from one currently-attached static IPv6 when available.
+	if probeIP != "" && (m.probeDialFn != nil || runtime.GOOS == "linux") {
+		dialFn := m.probeDialFn
+		if dialFn == nil {
+			dialFn = dialFromIPv6
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		target, err := dialFn(ctx, probeIP)
+		if err != nil {
+			res.Passed = false
+			res.Message = fmt.Sprintf("检测到 %d 条独立 IPv6，但测试地址 %s 无法连通公网 IPv6: %v", len(valid), probeIP, err)
+			return res
+		}
+		res.Passed = true
+		res.Mode = "static_pool"
+		res.Message = fmt.Sprintf("检测通过（独立 IPv6 池模式）：已保留默认主 IPv6 %s，可分发 %d 条独立 /128 IPv6（已验证 %s -> %s）", reserved, len(pool), probeIP, target)
+		return res
+	}
+
+	res.Passed = true
+	res.Mode = "static_pool"
+	res.Message = fmt.Sprintf("检测通过（独立 IPv6 池模式）：已保留默认主 IPv6 %s，共 %d 条独立 /128 IPv6 可供分发", reserved, len(pool))
+	return res
+}
+

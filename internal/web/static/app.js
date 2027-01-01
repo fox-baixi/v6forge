@@ -399,13 +399,55 @@ function getPrimaryIPMap() {
   return map;
 }
 
-function buildIPPickerItems() {
+function getWGAllocatedIPMap() {
+  const map = new Map();
+  const peers = (state.wg && state.wg.config && Array.isArray(state.wg.config.peers)) ? state.wg.config.peers : [];
+  peers.forEach((p) => {
+    const cidr = String(p.assigned_cidr || "").trim();
+    if (cidr) {
+      const [ip, mask] = cidr.split("/");
+      if (ip && (!mask || mask === "128")) {
+        map.set(ip.trim(), p.name || p.id || "WG");
+      }
+    }
+    const cip = String(p.client_ip || "").trim();
+    if (cip && !map.has(cip)) {
+      map.set(cip, p.name || p.id || "WG");
+    }
+  });
+  return map;
+}
+
+function getFullPortListenIPSet(excludeRuleId) {
+  const set = new Set();
+  (state.rules || []).forEach((r) => {
+    if (excludeRuleId && r.id === excludeRuleId) return;
+    if (r.port_mode !== "all") return;
+    const lip = String(r.listen_ip || "").trim();
+    if (lip && lip !== "0.0.0.0" && lip !== "::") {
+      set.add(lip);
+    }
+  });
+  return set;
+}
+
+function buildIPPickerItems(pickerType) {
   const items = [];
   const seen = new Set();
   const primaryMap = getPrimaryIPMap();
+  const wgMap = getWGAllocatedIPMap();
+  const editingId = $("rule-id") ? $("rule-id").value : "";
+  const fullPortHidden = pickerType === "listen" ? getFullPortListenIPSet(editingId) : new Set();
+
+  const shouldSkip = (addr) => {
+    if (!addr || seen.has(addr)) return true;
+    if (wgMap.has(addr)) return true;
+    if (fullPortHidden.has(addr)) return true;
+    return false;
+  };
 
   primaryMap.forEach((p) => {
-    if (!p.address || seen.has(p.address)) return;
+    if (shouldSkip(p.address)) return;
     seen.add(p.address);
     items.push({
       address: p.address,
@@ -417,7 +459,7 @@ function buildIPPickerItems() {
   });
 
   (state.ips || []).forEach((ip) => {
-    if (!ip.address || seen.has(ip.address)) return;
+    if (shouldSkip(ip.address)) return;
     seen.add(ip.address);
     items.push({
       address: ip.address,
@@ -431,13 +473,13 @@ function buildIPPickerItems() {
   return items;
 }
 
-function setupComboPicker(inputId, menuId, onSelect) {
+function setupComboPicker(inputId, menuId, onSelect, pickerType) {
   const input = $(inputId);
   const menu = $(menuId);
   if (!input || !menu) return;
 
   const renderMenu = (filterText) => {
-    const all = buildIPPickerItems();
+    const all = buildIPPickerItems(pickerType);
     const q = (filterText || "").trim().toLowerCase();
     // If the input already equals one of the exact items, show all items on focus so user can switch easily.
     const exactMatch = all.some((it) => it.address.toLowerCase() === q);
@@ -497,6 +539,8 @@ function setupComboPicker(inputId, menuId, onSelect) {
 
 function renderIPTables() {
   const primaryMap = getPrimaryIPMap();
+  const wgMap = getWGAllocatedIPMap();
+  const fullPortSet = getFullPortListenIPSet("");
 
   if (state.ips.length === 0) {
     $("ip-table").innerHTML = `<p class="muted">IP 池为空，可点击上方「一键导入本机已有 IP」或切换到「抽取新 IP」从本机 /64 网段抽取</p>`;
@@ -507,9 +551,11 @@ function renderIPTables() {
         <tbody>
           ${state.ips.map((ip) => {
             const isPrimary = ip.bind_mode === "existing" || primaryMap.has(ip.address);
+            const wgPeerName = wgMap.get(ip.address);
+            const isFullPort = fullPortSet.has(ip.address);
             return `
             <tr>
-              <td><code>${esc(ip.address)}</code>${isPrimary ? ` <span class="badge badge-ok">主IP</span>` : ""}${natBadge(ip.address)}</td>
+              <td><code>${esc(ip.address)}</code>${isPrimary ? ` <span class="badge badge-ok">主IP</span>` : ""}${natBadge(ip.address)}${wgPeerName ? ` <span class="badge badge-purple">WG: ${esc(wgPeerName)}</span>` : ""}${isFullPort ? ` <span class="badge badge-blue">全端口转发中</span>` : ""}</td>
               <td><span class="badge ${ip.family === "ipv6" ? "badge-purple" : "badge-blue"}">${esc(ip.family)}</span></td>
               <td>${ip.subnet ? `<code>${esc(ip.subnet)}</code>` : "-"}</td>
               <td>${esc(ip.interface || "-")}</td>
@@ -769,13 +815,24 @@ function renderWGPanel() {
   const cfg = wg.config || {};
   const probe = cfg.prefix_probe || {};
   const passed = Boolean(probe.passed);
+  const isStaticPool = passed && probe.mode === "static_pool";
+  const poolStats = wg.static_pool_stats || null;
 
-  let probeBadge = `<span class="badge badge-warn">/64 未检测</span>`;
+  let probeBadge = `<span class="badge badge-warn">IPv6 未检测</span>`;
   if (probe.checked_at) {
-    probeBadge = passed
-      ? `<span class="badge badge-ok">/64 已通过 (${esc(probe.prefix)})</span>`
-      : `<span class="badge badge-err">/64 无完整权限</span>`;
+    if (isStaticPool) {
+      const avail = poolStats ? poolStats.available : (probe.static_pool_ips || []).length;
+      const total = poolStats ? poolStats.total : (probe.static_pool_ips || []).length;
+      probeBadge = `<span class="badge badge-ok" title="${esc(probe.message || "")}">独立 IPv6 池 (${avail}/${total} 可用)</span>`;
+    } else if (passed) {
+      probeBadge = `<span class="badge badge-ok">/64 已通过 (${esc(probe.prefix)})</span>`;
+    } else {
+      probeBadge = `<span class="badge badge-err">IPv6 无分发权限</span>`;
+    }
   }
+  const reservedInfo = isStaticPool && probe.reserved_host_ipv6
+    ? `<span class="muted">保留默认: <code>${esc(probe.reserved_host_ipv6)}</code></span>`
+    : "";
   const runBadge = rt.running
     ? `<span class="badge badge-ok">运行中 · ${esc(rt.interface)}:${esc(cfg.listen_port || 51820)}</span>`
     : `<span class="badge badge-warn">未启动</span>`;
@@ -790,6 +847,7 @@ function renderWGPanel() {
 
   $("wg-status-badges").innerHTML = `
     ${probeBadge}
+    ${reservedInfo}
     ${toolBadge}
     ${runBadge}
     ${adBadge}
@@ -801,8 +859,22 @@ function renderWGPanel() {
   $("btn-wg-probe").className = passed ? "btn btn-ghost btn-sm" : "btn btn-primary btn-sm";
   $("btn-wg-open-add").disabled = !passed;
 
+  // In static_pool mode only /128 single addresses can be distributed.
+  ["wg-peer-prefix", "wg-enroll-prefix", "wg-ad-opt-prefix"].forEach((selId) => {
+    const sel = $(selId);
+    if (!sel) return;
+    Array.from(sel.options).forEach((opt) => {
+      if (opt.value && opt.value !== "128") {
+        opt.disabled = isStaticPool;
+      }
+    });
+    if (isStaticPool && sel.value && sel.value !== "128") {
+      sel.value = "128";
+    }
+  });
+
   if (!passed) {
-    $("wg-locked-notice").innerHTML = `<strong>🔒 功能未开放：</strong>需先验证服务器拥有完整的 IPv6 网段权限（非仅单条可用）。请点击上方 <strong>「检测 /64 权限」</strong>。${probe.message ? `<div style="margin-top:4px;font-size:12px;opacity:.9">${esc(probe.message)}</div>` : ""}`;
+    $("wg-locked-notice").innerHTML = `<strong>🔒 功能未开放：</strong>需先验证服务器拥有完整 IPv6 网段权限或至少 2 条独立公网 IPv6（保留 1 条默认主 IPv6 给宿主机）。请点击上方 <strong>「检测 IPv6 权限」</strong>。${probe.message ? `<div style="margin-top:4px;font-size:12px;opacity:.9">${esc(probe.message)}</div>` : ""}`;
     $("wg-locked-notice").classList.remove("hidden");
   } else {
     $("wg-locked-notice").classList.add("hidden");
@@ -1464,8 +1536,8 @@ function updateRulePortUI() {
 }
 $("rule-port-mode").addEventListener("change", updateRulePortUI);
 $("rule-exclude-ports").addEventListener("input", updatePrimaryAllPortWarning);
-setupComboPicker("rule-listen-ip", "rule-listen-ip-menu", updatePrimaryAllPortWarning);
-setupComboPicker("rule-through-ip", "rule-through-ip-menu");
+setupComboPicker("rule-listen-ip", "rule-listen-ip-menu", updatePrimaryAllPortWarning, "listen");
+setupComboPicker("rule-through-ip", "rule-through-ip-menu", null, "through");
 
 $("btn-new-rule").addEventListener("click", () => {
   $("rule-editor-title").textContent = "新增转发规则";
@@ -1482,18 +1554,21 @@ $("btn-cancel-rule").addEventListener("click", () => {
 
 async function loadRules() {
   try {
-    const [ruleData, ipData, ifaceData, settingsData] = await Promise.all([
+    const [ruleData, ipData, ifaceData, settingsData, wgData] = await Promise.all([
       api("GET", "/api/rules"),
       api("GET", "/api/ips"),
       api("GET", "/api/network/interfaces"),
       api("GET", "/api/settings"),
+      api("GET", "/api/wg/status").catch(() => null),
     ]);
     state.rules = ruleData.rules || [];
     state.ips = ipData.managed_ips || [];
     state.interfaces = ifaceData.interfaces || [];
     state.primaryIPs = ifaceData.primary_ips || [];
     state.settings = settingsData || null;
+    if (wgData) state.wg = wgData;
     renderRulesTable();
+    renderIPTables();
     updatePrimaryAllPortWarning();
   } catch (err) {
     toast(err.message, true);

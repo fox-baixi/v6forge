@@ -400,6 +400,75 @@ func (s *Server) wgPeerConflict(addr netip.Addr) (peerName, assignedCIDR string,
 	return "", "", false
 }
 
+// forwardingUsedIPs returns canonical IP -> ruleName for every specific IP
+// currently referenced by any forwarding rule's listen_ip or through_ip.
+func (s *Server) forwardingUsedIPs() map[string]string {
+	used := make(map[string]string)
+	for _, r := range s.store.ListRules() {
+		for _, raw := range []string{r.ListenIP, r.ThroughIP} {
+			ip := strings.TrimSpace(raw)
+			if ip == "" || ip == "0.0.0.0" || ip == "::" {
+				continue
+			}
+			if a, err := netip.ParseAddr(ip); err == nil {
+				canon := a.Unmap().String()
+				if _, exists := used[canon]; !exists {
+					used[canon] = r.Name
+				}
+			}
+		}
+	}
+	return used
+}
+
+func canonicalListenIP(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0.0.0.0" || s == "::" {
+		return s
+	}
+	if a, err := netip.ParseAddr(s); err == nil {
+		return a.Unmap().String()
+	}
+	return s
+}
+
+// validateRuleIPConflicts enforces:
+// 1. WireGuard and forwarding rules are strictly mutually exclusive on the same IP.
+// 2. Forwarding rules may reuse the same listen_ip across port rules, EXCEPT an IP that
+//    already has a full-port ("all") forwarding rule cannot be reused by another rule.
+func (s *Server) validateRuleIPConflicts(rule model.Rule, excludeRuleID string) error {
+	if lip := strings.TrimSpace(rule.ListenIP); lip != "" && lip != "0.0.0.0" && lip != "::" {
+		if addr, err := netip.ParseAddr(lip); err == nil {
+			if peerName, peerCIDR, conflict := s.wgPeerConflict(addr); conflict {
+				return fmt.Errorf("监听 IP %s 已分配给 WireGuard 节点「%s」(%s)，WireGuard 与转发规则不能共用同一 IP", addr.Unmap().String(), peerName, peerCIDR)
+			}
+		}
+	}
+	if tip := strings.TrimSpace(rule.ThroughIP); tip != "" {
+		if addr, err := netip.ParseAddr(tip); err == nil {
+			if peerName, peerCIDR, conflict := s.wgPeerConflict(addr); conflict {
+				return fmt.Errorf("出口 IP %s 已分配给 WireGuard 节点「%s」(%s)，WireGuard 与转发规则不能共用同一 IP", addr.Unmap().String(), peerName, peerCIDR)
+			}
+		}
+	}
+
+	targetListen := canonicalListenIP(rule.ListenIP)
+	if targetListen != "" && targetListen != "0.0.0.0" && targetListen != "::" {
+		for _, existing := range s.store.ListRules() {
+			if existing.ID == excludeRuleID {
+				continue
+			}
+			if canonicalListenIP(existing.ListenIP) != targetListen {
+				continue
+			}
+			if existing.PortMode == model.PortModeAll {
+				return fmt.Errorf("监听 IP %s 已配置全端口转发规则「%s」，不可再添加其他转发规则", targetListen, existing.Name)
+			}
+		}
+	}
+	return nil
+}
+
 // filterHostInterfaces excludes the panel's WireGuard virtual interface (e.g. wg-v6),
 // loopback interfaces, ULA (fc00::/7) internal prefixes, and any WireGuard peer sub-prefixes
 // so local IP pool splitting and primary IP detection never collide with WireGuard.
@@ -792,6 +861,10 @@ func (s *Server) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := s.validateRuleIPConflicts(rule, ""); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	saved, err := s.store.AddRule(rule)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -813,6 +886,10 @@ func (s *Server) handleUpdateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := engine.ValidateRule(&rule); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.validateRuleIPConflicts(rule, id); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

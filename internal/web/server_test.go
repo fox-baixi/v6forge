@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fox-baixi/v6forge/internal/auth"
+	"github.com/fox-baixi/v6forge/internal/engine"
 	"github.com/fox-baixi/v6forge/internal/model"
 	"github.com/fox-baixi/v6forge/internal/netmgr"
 	"github.com/fox-baixi/v6forge/internal/store"
@@ -1161,6 +1162,175 @@ func TestSoftwareUpdateDetectionAndSemver(t *testing.T) {
 	}
 	if len(pkgRefreshFlags) != 3 || pkgRefreshFlags[0] || pkgRefreshFlags[1] || !pkgRefreshFlags[2] {
 		t.Fatalf("unexpected pkg refresh flags: %+v", pkgRefreshFlags)
+	}
+}
+
+func TestWGAndForwardingMutualExclusionAndReuse(t *testing.T) {
+	srv, st, h := newTestServer(t, "admin", "StrongPass!2026")
+	srv.engMgr = engine.NewManager(st, netmgr.NewManager(), t.TempDir())
+
+	// Configure static_pool mode with 1 reserved host IPv6 (::10) and 2 distributable pool IPv6s (::11, ::12).
+	_, err := st.UpdateWGConfig(func(c *model.WGConfig) error {
+		c.Enabled = true
+		c.ParentInterface = "eth0"
+		c.PrefixProbe = model.WGPrefixProbe{
+			Interface:        "eth0",
+			Passed:           true,
+			Mode:             "static_pool",
+			ReservedHostIPv6: "2001:db8:2::10",
+			StaticPoolIPs:    []string{"2001:db8:2::11", "2001:db8:2::12"},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateWGConfig failed: %v", err)
+	}
+
+	clientIP := "203.0.113.95:12345"
+	loginRec := postJSON(t, h, http.MethodPost, "/api/login", map[string]string{
+		"username": "admin",
+		"password": "StrongPass!2026",
+	}, clientIP)
+	cookie := loginRec.Result().Cookies()[0]
+
+	doAuthed := func(method, path string, body any) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:8090"+path, &buf)
+		req.Host = "127.0.0.1:8090"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "http://127.0.0.1:8090")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Forwarding rules CAN reuse the same listen_ip across different ports.
+	r1 := doAuthed(http.MethodPost, "/api/rules", map[string]any{
+		"name":        "fwd-80",
+		"enabled":     true,
+		"protocol":    "tcp",
+		"port_mode":   "single",
+		"listen_ip":   "2001:db8:2::11",
+		"listen_port": "80",
+		"remote_host": "1.1.1.1",
+		"remote_port": "80",
+	})
+	if r1.Code != http.StatusOK {
+		t.Fatalf("expected first forwarding rule to succeed, got %d (%s)", r1.Code, r1.Body.String())
+	}
+	r2 := doAuthed(http.MethodPost, "/api/rules", map[string]any{
+		"name":        "fwd-443",
+		"enabled":     true,
+		"protocol":    "tcp",
+		"port_mode":   "single",
+		"listen_ip":   "2001:db8:2::11",
+		"listen_port": "443",
+		"remote_host": "1.1.1.1",
+		"remote_port": "443",
+	})
+	if r2.Code != http.StatusOK {
+		t.Fatalf("expected forwarding IP reuse on different port to succeed, got %d (%s)", r2.Code, r2.Body.String())
+	}
+
+	// 2. WireGuard MUST skip ReservedHostIPv6 (::10) and forwarding-used IP (::11), allocating ::12.
+	p1 := doAuthed(http.MethodPost, "/api/wg/peers", map[string]any{
+		"name":       "wg-node-1",
+		"prefix_len": 128,
+	})
+	if p1.Code != http.StatusOK {
+		t.Fatalf("expected WG peer creation to succeed, got %d (%s)", p1.Code, p1.Body.String())
+	}
+	var p1Resp struct {
+		Peer model.WGPeer `json:"peer"`
+	}
+	if err := json.Unmarshal(p1.Body.Bytes(), &p1Resp); err != nil {
+		t.Fatalf("decode peer: %v", err)
+	}
+	if p1Resp.Peer.AssignedCIDR != "2001:db8:2::12/128" {
+		t.Fatalf("expected WG to allocate 2001:db8:2::12/128, got %s", p1Resp.Peer.AssignedCIDR)
+	}
+
+	// 3. Second WG peer MUST fail (pool exhausted: ::10 reserved, ::11 forwarding, ::12 WG).
+	p2 := doAuthed(http.MethodPost, "/api/wg/peers", map[string]any{
+		"name":       "wg-node-2",
+		"prefix_len": 128,
+	})
+	if p2.Code != http.StatusBadRequest {
+		t.Fatalf("expected second WG peer to fail when pool exhausted, got %d (%s)", p2.Code, p2.Body.String())
+	}
+
+	// 4. Forwarding rule using WG's IP (::12) as listen_ip or through_ip MUST be rejected.
+	rWGListen := doAuthed(http.MethodPost, "/api/rules", map[string]any{
+		"name":        "fwd-wg-listen",
+		"enabled":     true,
+		"protocol":    "tcp",
+		"port_mode":   "single",
+		"listen_ip":   "2001:db8:2::12",
+		"listen_port": "8080",
+		"remote_host": "1.1.1.1",
+	})
+	if rWGListen.Code != http.StatusBadRequest {
+		t.Fatalf("expected forwarding rule on WG listen_ip to be rejected, got %d (%s)", rWGListen.Code, rWGListen.Body.String())
+	}
+	rWGThrough := doAuthed(http.MethodPost, "/api/rules", map[string]any{
+		"name":        "fwd-wg-through",
+		"enabled":     true,
+		"protocol":    "tcp",
+		"port_mode":   "single",
+		"listen_ip":   "2001:db8:2::11",
+		"listen_port": "8081",
+		"through_ip":  "2001:db8:2::12",
+		"remote_host": "1.1.1.1",
+	})
+	if rWGThrough.Code != http.StatusBadRequest {
+		t.Fatalf("expected forwarding rule on WG through_ip to be rejected, got %d (%s)", rWGThrough.Code, rWGThrough.Body.String())
+	}
+
+	// 5. Full-port forwarding rule on an IP blocks subsequent forwarding rules on that same listen_ip,
+	//    while editing the full-port rule itself remains allowed.
+	rAll := doAuthed(http.MethodPost, "/api/rules", map[string]any{
+		"name":        "fwd-all",
+		"enabled":     true,
+		"protocol":    "tcp+udp",
+		"port_mode":   "all",
+		"listen_ip":   "2001:db8:2::99",
+		"remote_host": "1.1.1.1",
+	})
+	if rAll.Code != http.StatusOK {
+		t.Fatalf("expected full-port rule to succeed, got %d (%s)", rAll.Code, rAll.Body.String())
+	}
+	var allResp struct {
+		Rule model.Rule `json:"rule"`
+	}
+	_ = json.Unmarshal(rAll.Body.Bytes(), &allResp)
+
+	rAfterAll := doAuthed(http.MethodPost, "/api/rules", map[string]any{
+		"name":        "fwd-after-all",
+		"enabled":     true,
+		"protocol":    "tcp",
+		"port_mode":   "single",
+		"listen_ip":   "2001:db8:2::99",
+		"listen_port": "9000",
+		"remote_host": "1.1.1.1",
+	})
+	if rAfterAll.Code != http.StatusBadRequest {
+		t.Fatalf("expected rule on already full-port forwarded IP to be rejected, got %d (%s)", rAfterAll.Code, rAfterAll.Body.String())
+	}
+
+	rEditAll := doAuthed(http.MethodPut, "/api/rules/"+allResp.Rule.ID, map[string]any{
+		"name":        "fwd-all-updated",
+		"enabled":     true,
+		"protocol":    "tcp+udp",
+		"port_mode":   "all",
+		"listen_ip":   "2001:db8:2::99",
+		"remote_host": "8.8.8.8",
+	})
+	if rEditAll.Code != http.StatusOK {
+		t.Fatalf("expected editing existing full-port rule to succeed, got %d (%s)", rEditAll.Code, rEditAll.Body.String())
 	}
 }
 

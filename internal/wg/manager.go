@@ -48,27 +48,34 @@ type RuntimeStatus struct {
 	LivePeers      map[string]PeerLiveStats `json:"live_peers"` // keyed by peer public key
 }
 
+type detachedHostAddr struct {
+	Iface string
+	CIDR  string
+}
+
 // Manager manages the host WireGuard IPv6 distribution interface, NDP proxy,
 // peer allocation, client config generation, and stale-peer liveness expiration.
 type Manager struct {
-	mu           sync.Mutex
-	store        *store.Store
-	netMgr       *netmgr.Manager
-	dataDir      string
-	lastError    string
-	ndppdCmd     *exec.Cmd
-	activeProxies map[string]string // ip -> parentIface currently proxied via `ip -6 neigh`
-	activeRoutes  map[string]string // cidr -> wgIface currently routed
-	probeDialFn   func(ctx context.Context, srcIP string) (string, error)
+	mu                sync.Mutex
+	store             *store.Store
+	netMgr            *netmgr.Manager
+	dataDir           string
+	lastError         string
+	ndppdCmd          *exec.Cmd
+	activeProxies     map[string]string           // ip -> parentIface currently proxied via `ip -6 neigh`
+	activeRoutes      map[string]string           // cidr -> wgIface currently routed
+	detachedHostAddrs map[string]detachedHostAddr // ip -> original host NIC CIDR temporarily detached for WG
+	probeDialFn       func(ctx context.Context, srcIP string) (string, error)
 }
 
 func NewManager(st *store.Store, nm *netmgr.Manager, dataDir string) *Manager {
 	return &Manager{
-		store:         st,
-		netMgr:        nm,
-		dataDir:       dataDir,
-		activeProxies: make(map[string]string),
-		activeRoutes:  make(map[string]string),
+		store:             st,
+		netMgr:            nm,
+		dataDir:           dataDir,
+		activeProxies:     make(map[string]string),
+		activeRoutes:      make(map[string]string),
+		detachedHostAddrs: make(map[string]detachedHostAddr),
 	}
 }
 
@@ -600,6 +607,26 @@ func (m *Manager) Apply() error {
 		}
 	}
 
+	// Detach any active /128 peer IP that is currently bound on ParentInterface
+	// (e.g. discrete static IPv6 pool mode) so kernel local-route doesn't hijack it.
+	// Never detach the reserved default host IPv6.
+	reservedHostIP := strings.TrimSpace(cfg.PrefixProbe.ReservedHostIPv6)
+	if cfg.ParentInterface != "" && len(desiredProxies) > 0 {
+		hostCIDRs := readInterfaceIPv6CIDRs(cfg.ParentInterface)
+		for ipStr, dev := range desiredProxies {
+			if ipStr == reservedHostIP {
+				continue
+			}
+			if origCIDR, bound := hostCIDRs[ipStr]; bound {
+				if _, err := runCmd(3*time.Second, "ip", "-6", "addr", "del", origCIDR, "dev", dev); err == nil {
+					if _, recorded := m.detachedHostAddrs[ipStr]; !recorded {
+						m.detachedHostAddrs[ipStr] = detachedHostAddr{Iface: dev, CIDR: origCIDR}
+					}
+				}
+			}
+		}
+	}
+
 	// Remove stale routes
 	for oldCIDR, oldIface := range m.activeRoutes {
 		if _, keep := desiredRoutes[oldCIDR]; !keep {
@@ -618,6 +645,13 @@ func (m *Manager) Apply() error {
 		if _, keep := desiredProxies[oldIP]; !keep {
 			_, _ = runCmd(3*time.Second, "ip", "-6", "neigh", "del", "proxy", oldIP, "dev", oldDev)
 			delete(m.activeProxies, oldIP)
+		}
+	}
+	// Restore any detached host static IPv6s that are no longer assigned to active WG peers
+	for oldIP, info := range m.detachedHostAddrs {
+		if _, keep := desiredProxies[oldIP]; !keep {
+			restoreHostStaticIPv6(info)
+			delete(m.detachedHostAddrs, oldIP)
 		}
 	}
 	// Apply desired single-IP NDP proxies
@@ -674,8 +708,43 @@ func (m *Manager) teardownLocked(cfg model.WGConfig) {
 	}
 	m.activeRoutes = make(map[string]string)
 
+	for oldIP, info := range m.detachedHostAddrs {
+		restoreHostStaticIPv6(info)
+		delete(m.detachedHostAddrs, oldIP)
+	}
+
 	if cfg.Interface != "" {
 		_, _ = runCmd(5*time.Second, "ip", "link", "del", "dev", cfg.Interface)
+	}
+}
+
+func readInterfaceIPv6CIDRs(iface string) map[string]string {
+	out, err := runCmd(3*time.Second, "ip", "-6", "-o", "addr", "show", "dev", iface, "scope", "global")
+	if err != nil {
+		return nil
+	}
+	res := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		for i := 0; i < len(fields)-1; i++ {
+			if fields[i] == "inet6" {
+				cidr := fields[i+1]
+				if pref, err := netip.ParsePrefix(cidr); err == nil {
+					res[pref.Addr().Unmap().String()] = cidr
+				}
+				break
+			}
+		}
+	}
+	return res
+}
+
+func restoreHostStaticIPv6(info detachedHostAddr) {
+	if info.Iface == "" || info.CIDR == "" {
+		return
+	}
+	if _, err := runCmd(3*time.Second, "ip", "-6", "addr", "replace", info.CIDR, "dev", info.Iface, "nodad", "preferred_lft", "0"); err != nil {
+		_, _ = runCmd(3*time.Second, "ip", "-6", "addr", "replace", info.CIDR, "dev", info.Iface, "preferred_lft", "0")
 	}
 }
 
@@ -1154,6 +1223,73 @@ func AllocatePeerRange(parentCIDR string, prefixLen int, excludeIPs []string, ex
 		}
 	}
 	return "", "", fmt.Errorf("父网段 %s 内无可用 /%d 子网", parent.String(), prefixLen)
+}
+
+// AllocatePeerFromPool allocates an available /128 IPv6 address from a discrete static IPv6 pool,
+// excluding reserved host IPv6, gateways, forwarding-occupied IPs, and existing WireGuard peers.
+func AllocatePeerFromPool(poolIPs []string, excludeIPs []string, existingPeers []model.WGPeer) (assignedCIDR, clientIP string, err error) {
+	excluded := make(map[string]struct{}, len(excludeIPs))
+	for _, s := range excludeIPs {
+		if a, err := netip.ParseAddr(strings.TrimSpace(s)); err == nil && a.Is6() {
+			excluded[a.Unmap().String()] = struct{}{}
+		}
+	}
+	var peerPrefixes []netip.Prefix
+	for _, p := range existingPeers {
+		if pref, err := netip.ParsePrefix(strings.TrimSpace(p.AssignedCIDR)); err == nil {
+			peerPrefixes = append(peerPrefixes, pref.Masked())
+		}
+	}
+
+	candidates := make([]netip.Addr, 0, len(poolIPs))
+	seen := make(map[string]struct{}, len(poolIPs))
+	for _, raw := range poolIPs {
+		s := strings.TrimSpace(raw)
+		if idx := strings.IndexByte(s, '/'); idx > 0 {
+			s = s[:idx]
+		}
+		addr, err := netip.ParseAddr(s)
+		if err != nil {
+			continue
+		}
+		addr = addr.Unmap()
+		if !addr.Is6() || !addr.IsGlobalUnicast() || addr.IsPrivate() {
+			continue
+		}
+		canon := addr.String()
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		if _, skip := excluded[canon]; skip {
+			continue
+		}
+		candPrefix := netip.PrefixFrom(addr, 128)
+		conflict := false
+		for _, occ := range peerPrefixes {
+			if candPrefix.Overlaps(occ) {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			continue
+		}
+		candidates = append(candidates, addr)
+	}
+
+	if len(candidates) == 0 {
+		return "", "", errors.New("可用独立 IPv6 池已耗尽（已保留默认主 IPv6，并排除被转发规则或现有节点占用的 IP）")
+	}
+
+	idx := 0
+	if len(candidates) > 1 {
+		if r, rErr := rand.Int(rand.Reader, big.NewInt(int64(len(candidates)))); rErr == nil {
+			idx = int(r.Int64())
+		}
+	}
+	chosen := candidates[idx]
+	return netip.PrefixFrom(chosen, 128).String(), chosen.String(), nil
 }
 
 // BuildClientConfig renders a complete client `wg-v6.conf` that ONLY routes IPv6
