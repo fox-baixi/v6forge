@@ -200,17 +200,6 @@ $("btn-logout").addEventListener("click", async () => {
   showLogin();
 });
 
-$("btn-apply-global").addEventListener("click", async () => {
-  try {
-    const res = await api("POST", "/api/engine/apply");
-    if (res.ok) toast("双引擎规则已成功应用");
-    else toast("部分引擎告警: " + res.error, true);
-    loadDashboard();
-  } catch (err) {
-    toast(err.message, true);
-  }
-});
-
 // Dashboard
 async function loadDashboard() {
   try {
@@ -279,6 +268,23 @@ async function loadDashboard() {
     toast(err.message, true);
   }
 }
+
+$("btn-reload-engine").addEventListener("click", async () => {
+  const btn = $("btn-reload-engine");
+  btn.disabled = true;
+  btn.textContent = "重载中...";
+  try {
+    const res = await api("POST", "/api/engine/apply");
+    if (res.ok) toast("双引擎已重载");
+    else toast("部分引擎告警: " + res.error, true);
+    loadDashboard();
+  } catch (err) {
+    toast(err.message, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "重载";
+  }
+});
 
 $("btn-refresh-status").addEventListener("click", loadDashboard);
 
