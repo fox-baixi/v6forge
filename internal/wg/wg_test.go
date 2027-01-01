@@ -646,6 +646,12 @@ func TestAllocatePeerFromPoolExcludesReservedAndForwarding(t *testing.T) {
 	if _, _, err := AllocatePeerFromPool(pool, excludes, existing); err == nil {
 		t.Fatalf("expected pool exhaustion error, got nil")
 	}
+
+	// Verify ip -6 route get src parsing matches real multi-IPv6 host output.
+	gotSrc := parseRouteGetSrc("2606:4700:4700::1111 from :: via fe80::1 dev ens17 proto ra src 2a0e:97c0:3f4:1::a14 metric 1024 pref medium")
+	if gotSrc != "2a0e:97c0:3f4:1::a14" {
+		t.Fatalf("expected parsed src 2a0e:97c0:3f4:1::a14, got %q", gotSrc)
+	}
 }
 
 

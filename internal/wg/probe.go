@@ -220,24 +220,32 @@ func (m *Manager) ProbeStaticIPv6Pool(iface string, candidateIPs []string, attac
 		return res
 	}
 
-	reserved := valid[0]
+	reserved := ""
 	if hint := strings.TrimSpace(reservedHint); hint != "" {
 		if a, err := netip.ParseAddr(hint); err == nil {
 			canonHint := a.Unmap().String()
-			if _, ok := seen[canonHint]; ok {
-				// Prefer existing reserved IP if it is still attached on the host (or if attachedOnHost is nil).
-				if attachedOnHost == nil || attachedOnHost[canonHint] {
-					reserved = canonHint
-				}
+			if _, ok := seen[canonHint]; ok && (attachedOnHost == nil || attachedOnHost[canonHint]) {
+				reserved = canonHint
 			}
 		}
 	}
-	// If reserved isn't attached on host (e.g. first entry came from a detached WG peer), prefer an attached IP.
-	if attachedOnHost != nil && !attachedOnHost[reserved] {
-		for _, ip := range valid {
-			if attachedOnHost[ip] {
-				reserved = ip
-				break
+	// If no explicit hint, ask Linux kernel which IPv6 it actually uses as default outbound source
+	// (`ip -6 route get`), because `ip addr` often lists newly-added extra IPv6s before the original primary IPv6.
+	if reserved == "" && runtime.GOOS == "linux" && m.probeDialFn == nil {
+		if defIP := detectDefaultOutboundIPv6(); defIP != "" {
+			if _, ok := seen[defIP]; ok && (attachedOnHost == nil || attachedOnHost[defIP]) {
+				reserved = defIP
+			}
+		}
+	}
+	if reserved == "" {
+		reserved = valid[0]
+		if attachedOnHost != nil && !attachedOnHost[reserved] {
+			for _, ip := range valid {
+				if attachedOnHost[ip] {
+					reserved = ip
+					break
+				}
 			}
 		}
 	}
@@ -282,5 +290,30 @@ func (m *Manager) ProbeStaticIPv6Pool(iface string, candidateIPs []string, attac
 	res.Mode = "static_pool"
 	res.Message = fmt.Sprintf("检测通过（独立 IPv6 池模式）：已保留默认主 IPv6 %s，共 %d 条独立 /128 IPv6 可供分发", reserved, len(pool))
 	return res
+}
+
+func detectDefaultOutboundIPv6() string {
+	for _, dst := range []string{"2606:4700:4700::1111", "2001:4860:4860::8888"} {
+		out, err := runCmd(3*time.Second, "ip", "-6", "route", "get", dst)
+		if err != nil {
+			continue
+		}
+		if src := parseRouteGetSrc(out); src != "" {
+			return src
+		}
+	}
+	return ""
+}
+
+func parseRouteGetSrc(out string) string {
+	fields := strings.Fields(out)
+	for i := 0; i < len(fields)-1; i++ {
+		if fields[i] == "src" {
+			if a, err := netip.ParseAddr(strings.TrimSpace(fields[i+1])); err == nil && a.Is6() && a.IsGlobalUnicast() && !a.IsPrivate() {
+				return a.Unmap().String()
+			}
+		}
+	}
+	return ""
 }
 
