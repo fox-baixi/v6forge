@@ -652,9 +652,10 @@ async function copyText(text, label = "内容") {
   }
 }
 
-async function loadWGStatus() {
+async function loadWGStatus(forceProbe = false) {
   try {
-    const data = await api("GET", "/api/wg/status");
+    const url = forceProbe ? "/api/wg/status?probe=1" : "/api/wg/status";
+    const data = await api("GET", url);
     state.wg = data;
     renderWGPanel();
   } catch (err) {
@@ -741,9 +742,6 @@ function fillWGSettingsModal() {
   const cfg = wg.config || {};
   $("wg-enabled").checked = Boolean(cfg.enabled);
   $("wg-iface").value = cfg.interface || "wg-v6";
-  $("wg-port").value = cfg.listen_port || 51820;
-  $("wg-stale-days").value = cfg.stale_days ?? 3;
-  $("wg-panel-url").value = cfg.panel_base_url || "";
   $("wg-enroll-enabled").checked = Boolean(cfg.enroll_enabled);
   $("wg-enroll-secret").value = cfg.enroll_secret || "";
   $("wg-enroll-secret").type = "password";
@@ -861,7 +859,6 @@ function renderWGPanel() {
     ${rt.last_error ? `<div class="alert-err" style="width:100%;margin-top:4px">${esc(rt.last_error)}</div>` : ""}
   `;
 
-  $("btn-wg-probe").className = passed ? "btn btn-ghost btn-sm" : "btn btn-primary btn-sm";
   $("btn-wg-open-add").disabled = !passed;
 
   // Only full /64 prefix mode supports < /128 subnet delegation.
@@ -889,7 +886,7 @@ function renderWGPanel() {
   }
 
   if (!passed) {
-    $("wg-locked-notice").innerHTML = `<strong>🔒 功能未开放：</strong>请先点击上方 <strong>「检测网络权限」</strong> 自动识别本机 IPv6 网段 / 独立 IPv6 池 / 单 IP 共享出口能力。${probe.message ? `<div style="margin-top:4px;font-size:12px;opacity:.9">${esc(probe.message)}</div>` : ""}`;
+    $("wg-locked-notice").innerHTML = `<strong>🔒 暂不可用：</strong>自动检测未发现可用的 IPv6 或 IPv4 分发能力，请确认本机网络后点击右上角 <strong>「刷新」</strong> 重新检测。${probe.message ? `<div style="margin-top:4px;font-size:12px;opacity:.9">${esc(probe.message)}</div>` : ""}`;
     $("wg-locked-notice").classList.remove("hidden");
   } else {
     $("wg-locked-notice").classList.add("hidden");
@@ -1233,29 +1230,6 @@ $("wg-peer-connect-mode").addEventListener("change", () => {
   $("wg-peer-reverse-port-wrap").classList.toggle("hidden", !isRev);
 });
 
-$("btn-wg-probe").addEventListener("click", async () => {
-  const btn = $("btn-wg-probe");
-  btn.disabled = true;
-  btn.textContent = "检测中...";
-  try {
-    const res = await api("POST", "/api/wg/probe", {
-      prefix: "",
-      interface: "",
-    });
-    if (res.probe && res.probe.passed) {
-      toast((res.probe && res.probe.message) || "检测通过！已开放 WireGuard 分发功能");
-    } else {
-      toast((res.probe && res.probe.message) || "未检测到可用的分发能力", true);
-    }
-    await loadWGStatus();
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    btn.disabled = false;
-    btn.textContent = "检测网络权限";
-  }
-});
-
 async function saveWGConfig(rotateSecret = false, closeOnSuccess = true) {
   const curCfg = (state.wg && state.wg.config) || {};
   const enrollEnabled = $("wg-enroll-enabled").checked;
@@ -1264,10 +1238,11 @@ async function saveWGConfig(rotateSecret = false, closeOnSuccess = true) {
   const payload = {
     enabled,
     interface: $("wg-iface").value.trim() || "wg-v6",
-    listen_port: Number($("wg-port").value) || 51820,
+    listen_port: curCfg.listen_port || 51820,
+    external_port: curCfg.external_port || 0,
     endpoint: curCfg.endpoint || "",
-    panel_base_url: $("wg-panel-url").value.trim(),
-    stale_days: Number($("wg-stale-days").value),
+    panel_base_url: curCfg.panel_base_url || "",
+    stale_days: curCfg.stale_days ?? 3,
     enroll_enabled: enrollEnabled,
     rotate_enroll_secret: rotateSecret,
     enroll_default_prefix: Number($("wg-enroll-prefix").value) || 128,
@@ -1303,7 +1278,7 @@ $("btn-rotate-enroll").addEventListener("click", () => {
   saveWGConfig(true, false);
 });
 
-$("btn-wg-refresh").addEventListener("click", loadWGStatus);
+$("btn-wg-refresh").addEventListener("click", () => loadWGStatus(true));
 $("btn-wg-prune").addEventListener("click", async () => {
   try {
     const res = await api("POST", "/api/wg/peers/prune-expired");
@@ -1877,8 +1852,13 @@ $("btn-refresh-software").addEventListener("click", () => loadSoftware(false));
 async function loadSettings() {
   loadSoftware();
   try {
-    const s = await api("GET", "/api/settings");
+    const [s, wgData] = await Promise.all([
+      api("GET", "/api/settings"),
+      api("GET", "/api/wg/status").catch(() => null),
+    ]);
     state.settings = s;
+    if (wgData) state.wg = wgData;
+    const wgCfg = (wgData && wgData.config) || (state.wg && state.wg.config) || {};
     const ver = s.panel_version || "dev";
     $("set-panel-version").textContent = `面板版本: ${ver}`;
     $("set-panel-runtime").textContent = [s.os_arch, s.go_version].filter(Boolean).join(" · ");
@@ -1898,6 +1878,11 @@ async function loadSettings() {
     $("set-cur-pass").value = "";
     $("set-new-user").value = "";
     $("set-new-pass").value = "";
+    if ($("set-wg-port")) $("set-wg-port").value = wgCfg.listen_port || 51820;
+    if ($("set-wg-external-port")) $("set-wg-external-port").value = wgCfg.external_port > 0 ? String(wgCfg.external_port) : "";
+    if ($("set-wg-ipv4")) $("set-wg-ipv4").value = wgCfg.endpoint || "";
+    if ($("set-wg-stale-days")) $("set-wg-stale-days").value = wgCfg.stale_days ?? 3;
+    if ($("set-wg-panel-url")) $("set-wg-panel-url").value = wgCfg.panel_base_url || "";
   } catch (err) {
     toast(err.message, true);
   }
@@ -1932,7 +1917,26 @@ $("settings-form").addEventListener("submit", async (e) => {
       $("login-user").focus();
       return;
     }
-    toast("设置已保存并重新应用引擎");
+
+    const curWG = (state.wg && state.wg.config) || {};
+    const extPortRaw = $("set-wg-external-port") ? $("set-wg-external-port").value.trim() : "";
+    const extPort = extPortRaw === "" ? 0 : (Number(extPortRaw) || 0);
+    const wgRes = await api("PUT", "/api/wg/config", {
+      enabled: Boolean(curWG.enabled),
+      interface: curWG.interface || "wg-v6",
+      listen_port: Number($("set-wg-port").value) || 51820,
+      external_port: extPort,
+      endpoint: $("set-wg-ipv4") ? $("set-wg-ipv4").value.trim() : (curWG.endpoint || ""),
+      panel_base_url: $("set-wg-panel-url").value.trim(),
+      stale_days: Number($("set-wg-stale-days").value),
+      enroll_enabled: Boolean(curWG.enroll_enabled),
+      enroll_default_prefix: curWG.enroll_default_prefix || 128,
+      enroll_default_priority: curWG.enroll_default_priority || "auto",
+      enroll_max_peers: curWG.enroll_max_peers || 50,
+      enroll_default_traffic_limit_gb: curWG.enroll_default_traffic_limit_gb || 0,
+    });
+    if (wgRes && wgRes.apply_warning) toast("设置已保存，WireGuard 告警: " + wgRes.apply_warning, true);
+    else toast("设置已保存并重新应用引擎");
     loadSettings();
   } catch (err) {
     toast(err.message, true);

@@ -1,14 +1,18 @@
 package web
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fox-baixi/v6forge/internal/auth"
@@ -104,6 +108,32 @@ func (s *Server) handleWGStatus(w http.ResponseWriter, r *http.Request) {
 	s.wgMgr.SyncLiveness(time.Now())
 
 	cfg, _ := s.wgMgr.EnsureServerKeys()
+
+	forceProbe := r.URL.Query().Get("probe") == "1"
+	if s.netMgr != nil {
+		if forceProbe || cfg.PrefixProbe.CheckedAt.IsZero() || !cfg.PrefixProbe.Passed {
+			if _, updatedCfg, err := s.runWGProbe("", ""); err == nil {
+				cfg = updatedCfg
+			}
+		} else if cfg.PrefixProbe.Passed && !cfg.PrefixProbe.IPv4EgressAvailable {
+			// Backfill IPv4 egress capability automatically for configs upgraded from older versions.
+			var hostIfaces []model.SystemInterface
+			if scanned, err := s.netMgr.ScanSystemInterfaces(); err == nil {
+				hostIfaces = s.filterHostInterfaces(scanned)
+			}
+			if v4Avail, v4Iface, v4OutIP := wg.DetectIPv4Egress(hostIfaces); v4Avail {
+				if updatedCfg, err := s.store.UpdateWGConfig(func(c *model.WGConfig) error {
+					c.PrefixProbe.IPv4EgressAvailable = true
+					c.PrefixProbe.IPv4Interface = v4Iface
+					c.PrefixProbe.IPv4OutIP = v4OutIP
+					return nil
+				}); err == nil {
+					cfg = updatedCfg
+				}
+			}
+		}
+	}
+
 	runtimeSt := s.wgMgr.Status()
 	hints := s.detectWGNetworkHints()
 	poolStats := s.wgStaticPoolStats(cfg)
@@ -123,22 +153,9 @@ func (s *Server) handleWGStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
-	if s.wgMgr == nil {
-		writeError(w, http.StatusServiceUnavailable, "WireGuard 模块未初始化")
-		return
-	}
-	var req struct {
-		Prefix    string `json:"prefix"`
-		Interface string `json:"interface"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-
-	prefix := strings.TrimSpace(req.Prefix)
-	iface := strings.TrimSpace(req.Interface)
+func (s *Server) runWGProbe(prefix, iface string) (model.WGPrefixProbe, model.WGConfig, error) {
+	prefix = strings.TrimSpace(prefix)
+	iface = strings.TrimSpace(iface)
 
 	var hostIfaces []model.SystemInterface
 	if s.netMgr != nil {
@@ -169,7 +186,7 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// If no < /128 prefix was found, still pick the first host NIC that has public IPv6 addresses
-	// so discrete static IPv6 pool detection can run.
+	// so discrete static IPv6 pool or single-IPv6 NAT6 detection can run.
 	if iface == "" {
 		for _, nic := range hostIfaces {
 			for _, raw := range nic.IPv6Addrs {
@@ -265,11 +282,32 @@ func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return probe, model.WGConfig{}, err
 	}
 	if !probe.Passed {
 		_ = s.wgMgr.Apply()
+	}
+	return probe, cfg, nil
+}
+
+func (s *Server) handleWGProbe(w http.ResponseWriter, r *http.Request) {
+	if s.wgMgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "WireGuard 模块未初始化")
+		return
+	}
+	var req struct {
+		Prefix    string `json:"prefix"`
+		Interface string `json:"interface"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+
+	probe, cfg, err := s.runWGProbe(req.Prefix, req.Interface)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
 	poolStats := s.wgStaticPoolStats(cfg)
 	cfg.ServerPrivateKey = ""
@@ -286,18 +324,19 @@ func (s *Server) handleWGUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled               bool                 `json:"enabled"`
-		Interface             string               `json:"interface"`
-		ListenPort            int                  `json:"listen_port"`
-		Endpoint              string               `json:"endpoint"`
-		PanelBaseURL          string               `json:"panel_base_url"`
-		ParentCIDR            string               `json:"parent_cidr"`
-		ParentInterface       string               `json:"parent_interface"`
-		MTU                   int                  `json:"mtu"`
-		StaleDays             int                  `json:"stale_days"`
-		EnrollEnabled         bool                 `json:"enroll_enabled"`
-		EnrollSecret          *string              `json:"enroll_secret,omitempty"`
-		RotateEnrollSecret    bool                 `json:"rotate_enroll_secret"`
+		Enabled                     bool                 `json:"enabled"`
+		Interface                   string               `json:"interface"`
+		ListenPort                  int                  `json:"listen_port"`
+		ExternalPort                *int                 `json:"external_port,omitempty"`
+		Endpoint                    string               `json:"endpoint"`
+		PanelBaseURL                string               `json:"panel_base_url"`
+		ParentCIDR                  string               `json:"parent_cidr"`
+		ParentInterface             string               `json:"parent_interface"`
+		MTU                         int                  `json:"mtu"`
+		StaleDays                   int                  `json:"stale_days"`
+		EnrollEnabled               bool                 `json:"enroll_enabled"`
+		EnrollSecret                *string              `json:"enroll_secret,omitempty"`
+		RotateEnrollSecret          bool                 `json:"rotate_enroll_secret"`
 		EnrollDefaultPrefix         int                  `json:"enroll_default_prefix"`
 		EnrollDefaultPriority       model.WGPriorityMode `json:"enroll_default_priority"`
 		EnrollMaxPeers              int                  `json:"enroll_max_peers"`
@@ -325,6 +364,13 @@ func (s *Server) handleWGUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.ListenPort >= 1 && req.ListenPort <= 65535 {
 			c.ListenPort = req.ListenPort
+		}
+		if req.ExternalPort != nil {
+			ep := *req.ExternalPort
+			if ep < 0 || ep > 65535 {
+				return errors.New("无效的 UDP 外部端口（范围 1-65535，留空或 0 表示不启用）")
+			}
+			c.ExternalPort = ep
 		}
 		c.Endpoint = strings.TrimSpace(req.Endpoint)
 		c.PanelBaseURL = strings.TrimRight(strings.TrimSpace(req.PanelBaseURL), "/")
@@ -1031,6 +1077,29 @@ func (s *Server) buildNegotiateKVResponse(cfg model.WGConfig, peer model.WGPeer,
 		serverV6Ep = wg.FormatEndpoint(hints.PrimaryIPv6, cfg.ListenPort)
 	}
 
+	serverV4ExtEp := ""
+	serverV6ExtEp := ""
+	if cfg.ExternalPort >= 1 && cfg.ExternalPort <= 65535 && cfg.ExternalPort != cfg.ListenPort {
+		v4Host := ""
+		if serverV4Ep != "" {
+			if h, _, err := net.SplitHostPort(serverV4Ep); err == nil {
+				v4Host = h
+			}
+		}
+		if v4Host == "" && hints.HasOutboundIP4 && s.netMgr != nil {
+			v4Host = detectServerPublicIPv4Cached()
+		}
+		if v4Host != "" {
+			serverV4ExtEp = wg.FormatEndpoint(v4Host, cfg.ExternalPort)
+			if serverV4Ep == "" {
+				serverV4Ep = wg.FormatEndpoint(v4Host, cfg.ListenPort)
+			}
+		}
+		if serverV6Host != "" {
+			serverV6ExtEp = wg.FormatEndpoint(serverV6Host, cfg.ExternalPort)
+		}
+	}
+
 	mtu := cfg.MTU
 	if mtu < 1280 || mtu > 1500 {
 		mtu = 1420
@@ -1045,7 +1114,7 @@ func (s *Server) buildNegotiateKVResponse(cfg model.WGConfig, peer model.WGPeer,
 	}
 
 	return fmt.Sprintf(
-		"ASSIGNED_CIDR=%s\nADDR_WITH_MASK=%s\nDIST_MODE=%s\nNAT4_CIDR=%s\nSERVER_PUBKEY=%s\nPSK=%s\nMTU=%d\nPRIORITY=%s\nSERVER_V4_EP=%s\nSERVER_V6_EP=%s\nSERVER_V6_HOST=%s\nSERVER_IS_NAT_V4=%t\nSERVER_HAS_OUT_V4=%t\nCONNECT_MODE=%s\n",
+		"ASSIGNED_CIDR=%s\nADDR_WITH_MASK=%s\nDIST_MODE=%s\nNAT4_CIDR=%s\nSERVER_PUBKEY=%s\nPSK=%s\nMTU=%d\nPRIORITY=%s\nSERVER_V4_EP=%s\nSERVER_V4_EXT_EP=%s\nSERVER_V6_EP=%s\nSERVER_V6_EXT_EP=%s\nSERVER_V6_HOST=%s\nSERVER_IS_NAT_V4=%t\nSERVER_HAS_OUT_V4=%t\nCONNECT_MODE=%s\n",
 		peer.AssignedCIDR,
 		addrWithMask,
 		string(wg.EffectiveDistMode(peer)),
@@ -1055,7 +1124,9 @@ func (s *Server) buildNegotiateKVResponse(cfg model.WGConfig, peer model.WGPeer,
 		mtu,
 		string(prio),
 		serverV4Ep,
+		serverV4ExtEp,
 		serverV6Ep,
+		serverV6ExtEp,
 		serverV6Host,
 		hints.IsNATIPv4,
 		hints.HasOutboundIP4,
@@ -1893,5 +1964,54 @@ func validateCustomPoolCIDR(poolIPs []string, custom string, excludeIPs []string
 		}
 	}
 	return cand.String(), canon, nil
+}
+
+var (
+	pubIPv4CacheMu  sync.Mutex
+	pubIPv4CacheVal string
+	pubIPv4CacheAt  time.Time
+)
+
+// detectServerPublicIPv4Cached probes the server's external egress public IPv4 over tcp4
+// (for NAT IPv4 hosts that have an external UDP port mapping and leave Endpoint blank).
+func detectServerPublicIPv4Cached() string {
+	pubIPv4CacheMu.Lock()
+	if pubIPv4CacheVal != "" && time.Since(pubIPv4CacheAt) < 10*time.Minute {
+		val := pubIPv4CacheVal
+		pubIPv4CacheMu.Unlock()
+		return val
+	}
+	pubIPv4CacheMu.Unlock()
+
+	dialer := &net.Dialer{Timeout: 2500 * time.Millisecond}
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "tcp4", addr)
+			},
+		},
+	}
+	for _, endpoint := range []string{"https://api.ipify.org", "https://ipv4.icanhazip.com"} {
+		resp, err := client.Get(endpoint)
+		if err != nil {
+			continue
+		}
+		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 64))
+		_ = resp.Body.Close()
+		if rErr != nil || resp.StatusCode != http.StatusOK {
+			continue
+		}
+		s := strings.TrimSpace(string(body))
+		if a, pErr := netip.ParseAddr(s); pErr == nil && a.Unmap().Is4() && !wg.IsPrivateOrNATIPv4(a.Unmap().String()) {
+			ip := a.Unmap().String()
+			pubIPv4CacheMu.Lock()
+			pubIPv4CacheVal = ip
+			pubIPv4CacheAt = time.Now()
+			pubIPv4CacheMu.Unlock()
+			return ip
+		}
+	}
+	return ""
 }
 

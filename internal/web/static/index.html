@@ -246,7 +246,6 @@
         <div id="wg-gate-box" class="wg-status-strip">
           <div id="wg-status-badges" class="wg-status-left"></div>
           <div class="actions">
-            <button type="button" id="btn-wg-probe" class="btn btn-primary btn-sm">检测网络权限</button>
             <button type="button" id="btn-wg-prune" class="btn btn-ghost btn-sm">清理已废弃</button>
           </div>
         </div>
@@ -373,6 +372,27 @@
             <div class="field checkbox-field full">
               <label><input id="set-auto-boot" type="checkbox" /> 开机自动恢复 IP 绑定与转发规则</label>
             </div>
+            <div class="field full"><hr class="divider" style="margin:6px 0" /></div>
+            <div class="field">
+              <label>WireGuard UDP 监听端口</label>
+              <input id="set-wg-port" type="number" min="1" max="65535" value="51820" />
+            </div>
+            <div class="field">
+              <label>WireGuard UDP 外部端口</label>
+              <input id="set-wg-external-port" type="number" min="1" max="65535" placeholder="NAT 映射时选填，与原端口同时探测" />
+            </div>
+            <div class="field">
+              <label>WireGuard IPv4 连接地址</label>
+              <input id="set-wg-ipv4" type="text" placeholder="留空自动探测公网 IPv4，NAT 可填外网 IPv4 或直连域名" />
+            </div>
+            <div class="field">
+              <label>WireGuard 无连接废弃天数</label>
+              <input id="set-wg-stale-days" type="number" min="0" max="365" value="3" placeholder="默认 3 天，0 不废弃" />
+            </div>
+            <div class="field full">
+              <label>WireGuard 控制面访问地址</label>
+              <input id="set-wg-panel-url" type="text" placeholder="留空自动识别当前网址，或填 https://xxx.xx" />
+            </div>
             <div class="field full">
               <button type="submit" class="btn btn-primary">保存设置</button>
             </div>
@@ -406,7 +426,7 @@
         <div class="field">
           <label>分发模式</label>
           <select id="wg-peer-dist-mode">
-            <option value="auto">自动（有网段给网段，否则补缺）</option>
+            <option value="auto">自动</option>
             <option value="ipv6_public">IPv6</option>
             <option value="ipv4_nat">IPv4 出口 (NAT4)</option>
           </select>
@@ -545,23 +565,11 @@
       <h3>⚙ WireGuard 服务端设置</h3>
       <form id="wg-settings-form" class="form-grid" autocomplete="off">
         <div class="field checkbox-field full">
-          <label><input id="wg-enabled" type="checkbox" /> 启用本机 WireGuard IPv6 分发</label>
+          <label><input id="wg-enabled" type="checkbox" /> 启用本机 WireGuard 分发</label>
         </div>
-        <div class="field">
+        <div class="field full">
           <label>WireGuard 网卡名</label>
           <input id="wg-iface" type="text" value="wg-v6" />
-        </div>
-        <div class="field">
-          <label>UDP 监听端口</label>
-          <input id="wg-port" type="number" min="1" max="65535" value="51820" />
-        </div>
-        <div class="field">
-          <label>无连接废弃天数</label>
-          <input id="wg-stale-days" type="number" min="0" max="365" value="3" placeholder="默认 3 天，0 不废弃" />
-        </div>
-        <div class="field">
-          <label>控制面访问地址</label>
-          <input id="wg-panel-url" type="text" placeholder="留空自动识别当前网址，或填 https://xxx.xx" />
         </div>
 
         <div class="field full"><hr class="divider" style="margin:6px 0" /></div>

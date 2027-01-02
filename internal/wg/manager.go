@@ -2002,7 +2002,9 @@ PSK="$(get_kv PSK)"
 MTU_VAL="$(get_kv MTU)"
 PRIO_MODE="$(get_kv PRIORITY)"
 SERVER_V4_EP="$(get_kv SERVER_V4_EP)"
+SERVER_V4_EXT_EP="$(get_kv SERVER_V4_EXT_EP)"
 SERVER_V6_EP="$(get_kv SERVER_V6_EP)"
+SERVER_V6_EXT_EP="$(get_kv SERVER_V6_EXT_EP)"
 SERVER_V6_HOST="$(get_kv SERVER_V6_HOST)"
 SERVER_IS_NAT_V4="$(get_kv SERVER_IS_NAT_V4)"
 SERVER_HAS_OUT_V4="$(get_kv SERVER_HAS_OUT_V4)"
@@ -2135,47 +2137,59 @@ echo "[4/4] 开始自动协商最佳 WireGuard 连接方式..."
 DIAG_LOG=()
 CONNECTED_VIA=""
 
-# Stage 1: Forward IPv4 (peer -> server public/NAT-mapped IPv4)
+# Stage 1: Forward IPv4 (probe both external NAT-mapped UDP port and original listen port if configured)
 if [[ "${NEG_MODE}" != "reverse" ]]; then
-  if [[ -n "${SERVER_V4_EP}" ]]; then
-    echo " -> [尝试 1/3] 正向 IPv4 直连 (${SERVER_V4_EP})..."
-    write_wg_conf "forward" "${SERVER_V4_EP}" ""
-    wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
-    wg-quick up "${WG_IFACE}" >/dev/null 2>&1 || true
-    if wait_for_handshake 5; then
-      CONNECTED_VIA="forward_ipv4"
-      confirm_mode "${CONNECTED_VIA}"
-    else
-      DIAG_LOG+=("❌ [1/3 正向 IPv4] 连接 ${SERVER_V4_EP} 握手超时：请检查服务端防火墙是否放行对应 UDP 端口，或 NAT 端口映射是否配置正确")
+  V4_CANDS=()
+  [[ -n "${SERVER_V4_EXT_EP}" ]] && V4_CANDS+=("${SERVER_V4_EXT_EP}")
+  [[ -n "${SERVER_V4_EP}" && "${SERVER_V4_EP}" != "${SERVER_V4_EXT_EP}" ]] && V4_CANDS+=("${SERVER_V4_EP}")
+  if [[ "${#V4_CANDS[@]}" -gt 0 ]]; then
+    for cand_ep in "${V4_CANDS[@]}"; do
+      echo " -> [尝试 1/3] 正向 IPv4 直连 (${cand_ep})..."
+      write_wg_conf "forward" "${cand_ep}" ""
       wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
-    fi
+      wg-quick up "${WG_IFACE}" >/dev/null 2>&1 || true
+      if wait_for_handshake 5; then
+        CONNECTED_VIA="forward_ipv4"
+        confirm_mode "${CONNECTED_VIA}"
+        break
+      else
+        DIAG_LOG+=("❌ [1/3 正向 IPv4] 连接 ${cand_ep} 握手超时：请检查服务端防火墙是否放行对应 UDP 端口，或 NAT 端口映射是否配置正确")
+        wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+      fi
+    done
   else
     if [[ "${SERVER_IS_NAT_V4}" == "true" ]]; then
-      DIAG_LOG+=("⏭️ [1/3 正向 IPv4] 跳过：服务端为 NAT/内网 IPv4 且未配置外部 UDP 映射入口")
+      DIAG_LOG+=("⏭️ [1/3 正向 IPv4] 跳过：服务端为 NAT/内网 IPv4 且未配置外部 UDP 映射端口")
     else
       DIAG_LOG+=("⏭️ [1/3 正向 IPv4] 跳过：服务端未配置 IPv4 入口")
     fi
   fi
 fi
 
-# Stage 2: Forward IPv6 (peer -> server [primary IPv6]:port)
+# Stage 2: Forward IPv6 (probe both external UDP port and original listen port if configured)
 if [[ -z "${CONNECTED_VIA}" && "${NEG_MODE}" != "reverse" ]]; then
-  if [[ -z "${SERVER_V6_EP}" ]]; then
+  V6_CANDS=()
+  [[ -n "${SERVER_V6_EXT_EP}" ]] && V6_CANDS+=("${SERVER_V6_EXT_EP}")
+  [[ -n "${SERVER_V6_EP}" && "${SERVER_V6_EP}" != "${SERVER_V6_EXT_EP}" ]] && V6_CANDS+=("${SERVER_V6_EP}")
+  if [[ "${#V6_CANDS[@]}" -eq 0 ]]; then
     DIAG_LOG+=("⏭️ [2/3 正向 IPv6] 跳过：服务端未探测到可用主 IPv6 入口")
   elif [[ "${HAS_NATIVE_V6}" -ne 1 ]]; then
     DIAG_LOG+=("⏭️ [2/3 正向 IPv6] 跳过：本机没有原生 IPv6 连通性，无法通过 IPv6 直连服务端")
   else
-    echo " -> [尝试 2/3] 正向 IPv6 直连 (${SERVER_V6_EP})..."
-    write_wg_conf "forward" "${SERVER_V6_EP}" "${SERVER_V6_HOST}"
-    wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
-    wg-quick up "${WG_IFACE}" >/dev/null 2>&1 || true
-    if wait_for_handshake 5; then
-      CONNECTED_VIA="forward_ipv6"
-      confirm_mode "${CONNECTED_VIA}"
-    else
-      DIAG_LOG+=("❌ [2/3 正向 IPv6] 连接 ${SERVER_V6_EP} 握手超时：请检查服务端 IPv6 防火墙是否放行 UDP 监听端口")
+    for cand_ep in "${V6_CANDS[@]}"; do
+      echo " -> [尝试 2/3] 正向 IPv6 直连 (${cand_ep})..."
+      write_wg_conf "forward" "${cand_ep}" "${SERVER_V6_HOST}"
       wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
-    fi
+      wg-quick up "${WG_IFACE}" >/dev/null 2>&1 || true
+      if wait_for_handshake 5; then
+        CONNECTED_VIA="forward_ipv6"
+        confirm_mode "${CONNECTED_VIA}"
+        break
+      else
+        DIAG_LOG+=("❌ [2/3 正向 IPv6] 连接 ${cand_ep} 握手超时：请检查服务端 IPv6 防火墙是否放行对应 UDP 端口")
+        wg-quick down "${WG_IFACE}" >/dev/null 2>&1 || true
+      fi
+    done
   fi
 fi
 

@@ -204,6 +204,7 @@ type WGConfig struct {
 	Enabled                     bool           `json:"enabled"`
 	Interface                   string         `json:"interface"`               // Default: "wg-v6"
 	ListenPort                  int            `json:"listen_port"`             // Default: 51820
+	ExternalPort                int            `json:"external_port,omitempty"` // Optional NAT-mapped external UDP port; probed alongside ListenPort
 	Endpoint                    string         `json:"endpoint"`                // Public IPv4/domain:port reachable by remote servers
 	PanelBaseURL                string         `json:"panel_base_url"`          // Base URL used in generated curl commands
 	ParentCIDR                  string         `json:"parent_cidr"`             // Verified IPv6 prefix, e.g. 2401:b60:e0da:3e::/64
