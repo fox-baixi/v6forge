@@ -1243,6 +1243,7 @@ async function saveWGConfig(rotateSecret = false, closeOnSuccess = true) {
     endpoint: curCfg.endpoint || "",
     panel_base_url: curCfg.panel_base_url || "",
     stale_days: curCfg.stale_days ?? 3,
+    traffic_reset_day: curCfg.traffic_reset_day || 0,
     enroll_enabled: enrollEnabled,
     rotate_enroll_secret: rotateSecret,
     enroll_default_prefix: Number($("wg-enroll-prefix").value) || 128,
@@ -1882,6 +1883,7 @@ async function loadSettings() {
     if ($("set-wg-external-port")) $("set-wg-external-port").value = wgCfg.external_port > 0 ? String(wgCfg.external_port) : "";
     if ($("set-wg-ipv4")) $("set-wg-ipv4").value = wgCfg.endpoint || "";
     if ($("set-wg-stale-days")) $("set-wg-stale-days").value = wgCfg.stale_days ?? 3;
+    if ($("set-wg-reset-day")) $("set-wg-reset-day").value = wgCfg.traffic_reset_day > 0 ? String(wgCfg.traffic_reset_day) : "";
     if ($("set-wg-panel-url")) $("set-wg-panel-url").value = wgCfg.panel_base_url || "";
   } catch (err) {
     toast(err.message, true);
@@ -1921,6 +1923,8 @@ $("settings-form").addEventListener("submit", async (e) => {
     const curWG = (state.wg && state.wg.config) || {};
     const extPortRaw = $("set-wg-external-port") ? $("set-wg-external-port").value.trim() : "";
     const extPort = extPortRaw === "" ? 0 : (Number(extPortRaw) || 0);
+    const resetDayRaw = $("set-wg-reset-day") ? $("set-wg-reset-day").value.trim() : "";
+    const resetDay = resetDayRaw === "" ? 0 : (Number(resetDayRaw) || 0);
     const wgRes = await api("PUT", "/api/wg/config", {
       enabled: Boolean(curWG.enabled),
       interface: curWG.interface || "wg-v6",
@@ -1929,6 +1933,7 @@ $("settings-form").addEventListener("submit", async (e) => {
       endpoint: $("set-wg-ipv4") ? $("set-wg-ipv4").value.trim() : (curWG.endpoint || ""),
       panel_base_url: $("set-wg-panel-url").value.trim(),
       stale_days: Number($("set-wg-stale-days").value),
+      traffic_reset_day: resetDay,
       enroll_enabled: Boolean(curWG.enroll_enabled),
       enroll_default_prefix: curWG.enroll_default_prefix || 128,
       enroll_default_priority: curWG.enroll_default_priority || "auto",

@@ -713,4 +713,70 @@ func TestProbeSingleIPv6EgressAndNATAllocators(t *testing.T) {
 	}
 }
 
+func TestMonthlyTrafficResetAndQuotaRestore(t *testing.T) {
+	// Verify short-month clamping (resetDay=31 in Feb -> Feb 28).
+	feb28 := LatestMonthlyResetTime(time.Date(2027, 2, 28, 10, 0, 0, 0, time.UTC), 31)
+	if feb28.Month() != 2 || feb28.Day() != 28 {
+		t.Fatalf("expected Feb 28 reset, got %v", feb28)
+	}
+	// Before reset day in current month -> previous month's reset day.
+	prevJan := LatestMonthlyResetTime(time.Date(2027, 2, 10, 10, 0, 0, 0, time.UTC), 15)
+	if prevJan.Month() != 1 || prevJan.Day() != 15 {
+		t.Fatalf("expected Jan 15 reset, got %v", prevJan)
+	}
+
+	dir := t.TempDir()
+	st, err := store.New(filepath.Join(dir, "state.json"), 8090, "admin", "StrongPass!2026")
+	if err != nil {
+		t.Fatalf("store.New failed: %v", err)
+	}
+	_, err = st.UpdateWGConfig(func(c *model.WGConfig) error {
+		c.Enabled = false
+		c.TrafficResetDay = 1
+		c.Peers = []model.WGPeer{
+			{
+				ID:                "p-quota",
+				Name:              "monthly-peer",
+				Enabled:           false,
+				Status:            "quota_exceeded",
+				AssignedCIDR:      "2001:db8::2/128",
+				PublicKey:         "PUB_MONTHLY",
+				TrafficLimitBytes: 100 << 20,
+				TrafficUsedRx:     60 << 20,
+				TrafficUsedTx:     50 << 20,
+				LastKernelRx:      60 << 20,
+				LastKernelTx:      50 << 20,
+				CreatedAt:         time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC),
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("UpdateWGConfig failed: %v", err)
+	}
+
+	mgr := NewManager(st, nil, dir)
+
+	// Crossing Feb 1 -> must reset traffic to 0, sync kernel counters, and restore quota_exceeded peer to active!
+	mgr.syncLivenessWithLive(time.Date(2027, 2, 1, 8, 0, 0, 0, time.UTC), map[string]PeerLiveStats{
+		"PUB_MONTHLY": {RxBytes: 60 << 20, TxBytes: 50 << 20},
+	})
+	p := st.WGConfig().Peers[0]
+	if !p.Enabled || p.Status != "active" {
+		t.Fatalf("expected peer restored to active after monthly reset, got enabled=%v status=%s", p.Enabled, p.Status)
+	}
+	if p.TrafficUsedRx != 0 || p.TrafficUsedTx != 0 {
+		t.Fatalf("expected traffic reset to 0, got rx=%d tx=%d", p.TrafficUsedRx, p.TrafficUsedTx)
+	}
+
+	// Subsequent sync in the same month must NOT reset again.
+	mgr.syncLivenessWithLive(time.Date(2027, 2, 5, 8, 0, 0, 0, time.UTC), map[string]PeerLiveStats{
+		"PUB_MONTHLY": {RxBytes: 70 << 20, TxBytes: 55 << 20},
+	})
+	p2 := st.WGConfig().Peers[0]
+	if p2.TrafficUsedRx != 10<<20 || p2.TrafficUsedTx != 5<<20 {
+		t.Fatalf("expected 10 MiB / 5 MiB delta in new cycle, got rx=%d tx=%d", p2.TrafficUsedRx, p2.TrafficUsedTx)
+	}
+}
+
 

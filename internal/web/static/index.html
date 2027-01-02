@@ -389,7 +389,11 @@
               <label>WireGuard 无连接废弃天数</label>
               <input id="set-wg-stale-days" type="number" min="0" max="365" value="3" placeholder="默认 3 天，0 不废弃" />
             </div>
-            <div class="field full">
+            <div class="field">
+              <label>WireGuard 流量重置日 (1-31)</label>
+              <input id="set-wg-reset-day" type="number" min="1" max="31" placeholder="每月几号清零，留空不重置" />
+            </div>
+            <div class="field">
               <label>WireGuard 控制面访问地址</label>
               <input id="set-wg-panel-url" type="text" placeholder="留空自动识别当前网址，或填 https://xxx.xx" />
             </div>

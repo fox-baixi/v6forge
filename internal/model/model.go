@@ -191,6 +191,7 @@ type WGPeer struct {
 	TrafficLimitBytes int64          `json:"traffic_limit_bytes,omitempty"` // 0 = unlimited; bidirectional (rx+tx) cap in bytes
 	TrafficUsedRx     int64          `json:"traffic_used_rx,omitempty"`     // Persisted cumulative RX bytes
 	TrafficUsedTx     int64          `json:"traffic_used_tx,omitempty"`     // Persisted cumulative TX bytes
+	TrafficLastResetAt time.Time     `json:"traffic_last_reset_at,omitempty"` // Last monthly traffic reset timestamp
 	LastKernelRx      int64          `json:"last_kernel_rx,omitempty"`      // Last observed wg dump RX counter
 	LastKernelTx      int64          `json:"last_kernel_tx,omitempty"`      // Last observed wg dump TX counter
 	CreatedAt         time.Time      `json:"created_at"`
@@ -213,6 +214,7 @@ type WGConfig struct {
 	ServerPublicKey             string         `json:"server_public_key"`
 	MTU                         int            `json:"mtu"`                     // Default: 1420
 	StaleDays                   int            `json:"stale_days"`              // Default: 3 (0 disables auto-expiry)
+	TrafficResetDay             int            `json:"traffic_reset_day,omitempty"` // Monthly traffic reset day (1-31); 0 disables automatic reset
 	EnrollEnabled               bool           `json:"enroll_enabled"`          // Allow self-provisioning endpoint
 	EnrollSecret                string         `json:"enroll_secret,omitempty"` // Secret token for /api/wg/enroll
 	EnrollDefaultPrefix         int            `json:"enroll_default_prefix"`   // Default: 128 (/128 single IP)

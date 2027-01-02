@@ -944,6 +944,32 @@ func (m *Manager) SyncLiveness(now time.Time) int {
 	return m.syncLivenessWithLive(now, liveMap)
 }
 
+// LatestMonthlyResetTime returns the most recent 00:00:00 (in now's location) matching resetDay (1-31),
+// clamping to the last day of shorter months (e.g. resetDay=31 in Feb -> Feb 28/29).
+func LatestMonthlyResetTime(now time.Time, resetDay int) time.Time {
+	if resetDay < 1 {
+		resetDay = 1
+	}
+	if resetDay > 31 {
+		resetDay = 31
+	}
+	loc := now.Location()
+	makeDay := func(y int, m time.Month) time.Time {
+		lastDay := time.Date(y, m+1, 0, 0, 0, 0, 0, loc).Day()
+		d := resetDay
+		if d > lastDay {
+			d = lastDay
+		}
+		return time.Date(y, m, d, 0, 0, 0, 0, loc)
+	}
+	cand := makeDay(now.Year(), now.Month())
+	if !cand.After(now) {
+		return cand
+	}
+	prev := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc).AddDate(0, -1, 0)
+	return makeDay(prev.Year(), prev.Month())
+}
+
 func (m *Manager) syncLivenessWithLive(now time.Time, liveMap map[string]PeerLiveStats) int {
 	cfg := m.store.WGConfig()
 	if len(cfg.Peers) == 0 {
@@ -951,13 +977,46 @@ func (m *Manager) syncLivenessWithLive(now time.Time, liveMap map[string]PeerLiv
 	}
 
 	revokedCount := 0
+	reEnabledCount := 0
 	changed := false
 	staleLimit := time.Duration(cfg.StaleDays) * 24 * time.Hour
 	const persistDeltaThreshold = 1 << 20 // 1 MiB
 
+	var cycleStart time.Time
+	if cfg.TrafficResetDay >= 1 && cfg.TrafficResetDay <= 31 {
+		cycleStart = LatestMonthlyResetTime(now, cfg.TrafficResetDay)
+	}
+
 	_, err := m.store.UpdateWGConfig(func(c *model.WGConfig) error {
 		for i := range c.Peers {
 			p := &c.Peers[i]
+
+			// Monthly traffic reset check (runs before quota enforcement so quota_exceeded peers auto-recover).
+			if !cycleStart.IsZero() {
+				resetRef := p.TrafficLastResetAt
+				if resetRef.IsZero() {
+					resetRef = p.CreatedAt
+				}
+				if !resetRef.IsZero() && resetRef.Before(cycleStart) {
+					p.TrafficUsedRx = 0
+					p.TrafficUsedTx = 0
+					p.TrafficLastResetAt = cycleStart.UTC()
+					if live, ok := liveMap[p.PublicKey]; ok {
+						p.LastKernelRx = live.RxBytes
+						p.LastKernelTx = live.TxBytes
+					}
+					if p.Status == "quota_exceeded" {
+						p.Enabled = true
+						p.Status = "active"
+						p.ExpiredAt = time.Time{}
+						p.LastHandshakeAt = now.UTC()
+						reEnabledCount++
+						log.Printf("[wg] monthly reset (day %d): restored quota_exceeded peer %q (%s)", c.TrafficResetDay, p.Name, p.AssignedCIDR)
+					}
+					changed = true
+				}
+			}
+
 			if live, ok := liveMap[p.PublicKey]; ok {
 				if live.LatestHandshake > 0 {
 					hsTime := time.Unix(live.LatestHandshake, 0).UTC()
@@ -1040,7 +1099,7 @@ func (m *Manager) syncLivenessWithLive(now time.Time, liveMap map[string]PeerLiv
 	if err != nil && !errors.Is(err, errNoChange) {
 		log.Printf("[wg] SyncLiveness persist warning: %v", err)
 	}
-	if revokedCount > 0 && cfg.Enabled {
+	if (revokedCount > 0 || reEnabledCount > 0) && cfg.Enabled {
 		if err := m.Apply(); err != nil {
 			log.Printf("[wg] SyncLiveness apply warning: %v", err)
 		}

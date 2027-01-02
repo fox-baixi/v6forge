@@ -334,6 +334,7 @@ func (s *Server) handleWGUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		ParentInterface             string               `json:"parent_interface"`
 		MTU                         int                  `json:"mtu"`
 		StaleDays                   int                  `json:"stale_days"`
+		TrafficResetDay             *int                 `json:"traffic_reset_day,omitempty"`
 		EnrollEnabled               bool                 `json:"enroll_enabled"`
 		EnrollSecret                *string              `json:"enroll_secret,omitempty"`
 		RotateEnrollSecret          bool                 `json:"rotate_enroll_secret"`
@@ -397,6 +398,13 @@ func (s *Server) handleWGUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.StaleDays >= 0 && req.StaleDays <= 365 {
 			c.StaleDays = req.StaleDays
+		}
+		if req.TrafficResetDay != nil {
+			day := *req.TrafficResetDay
+			if day < 0 || day > 31 {
+				return errors.New("无效的流量重置日（范围 1-31，留空或 0 表示不自动重置）")
+			}
+			c.TrafficResetDay = day
 		}
 		c.Enabled = req.Enabled
 		c.EnrollEnabled = req.EnrollEnabled && req.Enabled
